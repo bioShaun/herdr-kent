@@ -18,7 +18,8 @@ const REF = "abc123def456";
 function stripExports(source) {
   return source
     .replace(/^import .*;\n/gm, "")
-    .replace(/^export (const|function|async function|class)/gm, "$1");
+    .replace(/^export (const|function|async function|class)/gm, "$1")
+    .replace(/^export \{[^}]*\};\n/gm, "");
 }
 
 async function load() {

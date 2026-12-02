@@ -17,7 +17,7 @@ const PENDING_KEY = 'kent.groups.pending.v1';
 const VERSIONS_KEY = 'kent.groups.sync.versions';
 const PROJECTS_KEY = 'kent.projects.v1';
 
-function loadKent({ sharedData = {}, storage = {}, spacesList = [], machineList = [], agentsList = [], execImpl = null, platform = null } = {}) {
+function loadKent({ sharedData = {}, storage = {}, spacesList = [], machineList = [], agentsList = [], execImpl = null, runImpl = null, platform = null } = {}) {
   let source = fs.readFileSync(MAIN, 'utf8');
   source = source.replace(/^import .*;\n/gm, '');
   source = source.replace(/export function /g, 'function ');
@@ -32,7 +32,7 @@ function loadKent({ sharedData = {}, storage = {}, spacesList = [], machineList 
     readProjects, projectEntries, rememberProject, forgetProject, projectKeyOf, normPath,
     agentMachine, agentsOnMachine, firstAgentOnMachine, parkedMachineNames,
     rememberTemporaryMachines, isTemporaryMachine, parseGroupDocEvent, eventsLookUnsupported,
-    waitGroupDocEvent, refreshGroupDocs,
+    waitGroupDocEvent, refreshGroupDocs, defaultGroupFor,
   };`;
 
   const localStorage = {
@@ -50,7 +50,7 @@ function loadKent({ sharedData = {}, storage = {}, spacesList = [], machineList 
     machines: () => machineList, // the other machines' layout documents: this computer has no entry
     agents: () => agentsList,
     panes: () => [],
-    run: () => {},
+    run: runImpl || (() => {}),
     openOverlay: () => {}, closeOverlay: () => {}, props: () => null,
     exec: execImpl || (async () => ({ code: 1, stdout: '', stderr: 'exec not stubbed' })),
     hc: async () => ({ code: 0, stdout: '{}', stderr: '' }),
@@ -491,6 +491,182 @@ async function testFoldRenameDeleteIntents() {
   assert.deepEqual(doc.in, {});
 }
 
+// The creation paths (top "New space", machine header +, Parked reopen) build
+// the virtual default group from per-machine data, where defaultFolded is a
+// boolean; machineRows builds it from readStore(), where it is a map keyed by
+// machine. A folded default must read as folded in both shapes, or a new space
+// lands hidden and nothing unfolds the group.
+async function testDefaultGroupFoldedShapes() {
+  const core = fakeCore();
+  const { kent } = loadKent({ machineList: [], spacesList: [], execImpl: core.exec });
+  const st = kent.machineStore(null);
+  kent.enqueueGroupOp(null, { type: 'fold', defaultGroup: true, folded: true }, { label: 'fold default' });
+  while (st.queue.length) await kent.processGroupOp(st, st.queue.shift());
+  assert.equal(kent.defaultGroupFor(null, kent.machineStore(null).data).folded, true, 'per-machine boolean shape');
+  assert.equal(kent.defaultGroupFor(null, kent.readStore()).folded, true, 'aggregate map shape');
+  assert.equal(kent.defaultGroupFor('vps', kent.machineStore('vps').data).folded, false, 'unfolded machine, boolean shape');
+  assert.equal(kent.defaultGroupFor('vps', kent.readStore()).folded, false, 'unfolded machine, map shape');
+}
+
+// The creation worker: folded targets unfold, plain double-clicks are dropped,
+// the new space is identified by folder/name when given, placement after an
+// anchor works in both directions, failures surface a notice, and a Parked
+// reopen returns to its old group and leaves the drawer.
+async function testSpaceCreationPaths() {
+  const core = fakeCore();
+  const spacesList = [];
+  const runCalls = [];
+  let nextId = 0;
+  let insert = 'push';
+  let createOnRun = true;
+  const runImpl = (cmd, args) => {
+    runCalls.push([cmd, args]);
+    if (cmd === 'space.new' && createOnRun) {
+      const space = { id: `n${++nextId}`, name: args.name ?? 'fresh', named: Boolean(args.name), folder: args.folder ?? '', machine: args.machine || null, active: true };
+      if (insert === 'unshift') spacesList.unshift(space);
+      else spacesList.push(space);
+    }
+  };
+  const { kent } = loadKent({ machineList: [], spacesList, execImpl: core.exec, runImpl });
+  const methods = kent.Spaces.prototype;
+  const spawned = [];
+  const cx = {
+    sleep: async () => {},
+    notify() {},
+    timer: { after: () => {} },
+    spawn(fn) { const p = fn(cx); spawned.push(p); return p; },
+  };
+  const settle = async () => { while (spawned.length) await spawned.shift(); };
+  const ctx = {
+    newSpaceRequests: [],
+    creating: null,
+    newSpaceWorker: false,
+    notice: null,
+    creatingFor: methods.creatingFor,
+    newSpaceInGroup: methods.newSpaceInGroup,
+    createSpaceInGroup: methods.createSpaceInGroup,
+    createdSpace: methods.createdSpace,
+    showNotice: methods.showNotice,
+    assignToGroup: methods.assignToGroup,
+    setGroupFolded: methods.setGroupFolded,
+    machineForSpace: methods.machineForSpace,
+    machineOfGroup: methods.machineOfGroup,
+    groupOf: methods.groupOf,
+    newSpaceHere: methods.newSpaceHere,
+    openParked: methods.openParked,
+  };
+  const drain = async () => {
+    const st = kent.machineStore(null);
+    while (st.queue.length) await kent.processGroupOp(st, st.queue.shift());
+  };
+  const defaultG = () => kent.defaultGroupFor(null, kent.machineStore(null).data);
+
+  // A folded default group unfolds once the space exists (machine header + path).
+  kent.machineStore(null).data.defaultFolded = true;
+  ctx.newSpaceInGroup(defaultG(), null, cx);
+  await settle();
+  assert.equal(runCalls[0][0], 'space.new');
+  assert.equal(spacesList.length, 1);
+  assert.equal(kent.machineStore(null).data.defaultFolded, false, 'folded default unfolds after creation');
+  await drain();
+  assert.ok(!core.getDoc(null).value?.defaultFolded, 'document does not keep default folded');
+
+  // A plain click while the same target is creating is dropped; a folder request queues.
+  ctx.creating = { group: null, machine: null };
+  ctx.newSpaceWorker = true;
+  ctx.newSpaceInGroup(defaultG(), null, cx);
+  assert.equal(ctx.newSpaceRequests.length, 0, 'plain click while busy is dropped');
+  ctx.newSpaceInGroup(defaultG(), null, cx, { folder: '/work/x' });
+  assert.equal(ctx.newSpaceRequests.length, 1, 'a folder request is deliberate and queues');
+  ctx.newSpaceRequests.length = 0;
+  ctx.newSpaceWorker = false;
+  ctx.creating = null;
+
+  // Folder/name identify our space even when another client's is active.
+  spacesList.length = 0;
+  spacesList.push(
+    { id: 'other', machine: null, folder: '/work/other', name: 'Other', active: true },
+    { id: 'mine', machine: null, folder: '/work/mine/', name: 'Mine', active: false },
+  );
+  assert.equal(ctx.createdSpace(new Set(), { machine: null, folder: '/work/mine' }).id, 'mine', 'folder wins over active');
+  assert.equal(ctx.createdSpace(new Set(), { machine: null, name: 'Mine' }).id, 'mine', 'name matches');
+  assert.equal(ctx.createdSpace(new Set(), { machine: null }).id, 'other', 'without a hint the active new space wins');
+
+  // Placement after an anchor, in both directions and the no-op case.
+  const anchorCases = [
+    { insert: 'unshift', start: ['a', 'b'], index: 2 },
+    { insert: 'push', start: ['a', 'b'], index: 2 },
+    { insert: 'push', start: ['a'], index: null },
+  ];
+  for (const c of anchorCases) {
+    spacesList.length = 0;
+    for (const id of c.start) spacesList.push({ id, machine: null, active: id === 'a', folder: '', name: id });
+    insert = c.insert;
+    runCalls.length = 0;
+    await ctx.createSpaceInGroup({ group: null, machine: null, afterId: 'a', unfold: false }, cx);
+    const move = runCalls.find(([cmd]) => cmd === 'space.move');
+    if (c.index == null) assert.ok(!move, 'already adjacent: no move');
+    else assert.ok(move && move[1].index === c.index, `move to ${c.index}, got ${move && move[1].index}`);
+  }
+  insert = 'push';
+
+  // Failure shows a notice: the generic one, or the request's own.
+  createOnRun = false;
+  ctx.notice = null;
+  await ctx.createSpaceInGroup({ group: null, machine: null, unfold: false }, cx);
+  assert.equal(ctx.notice?.text, "Couldn't create the new space.");
+  await ctx.createSpaceInGroup({ group: null, machine: null, unfold: false, notice: 'custom' }, cx);
+  assert.equal(ctx.notice?.text, 'custom');
+  createOnRun = true;
+
+  // A folded named group: the space is assigned and the group unfolds.
+  kent.enqueueGroupOp(null, { type: 'create', id: 'g1', name: 'One' }, { label: 'create' });
+  kent.enqueueGroupOp(null, { type: 'fold', id: 'g1', folded: true }, { label: 'fold' });
+  await drain();
+  spacesList.length = 0;
+  runCalls.length = 0;
+  const g = kent.readStore().groups.find((x) => x.id === 'g1');
+  assert.equal(g.folded, true);
+  ctx.newSpaceInGroup(g, null, cx);
+  await settle();
+  await drain();
+  const doc = core.getDoc(null).value;
+  assert.deepEqual(doc.in.g1, [spacesList[0].id], 'new space assigned to the named group');
+  assert.equal(doc.groups.find((x) => x.id === 'g1').folded, false, 'folded named group unfolds');
+
+  // Parked reopen: back to the old group, folder/name passed, drawer entry gone.
+  kent.rememberProject({ machine: null, folder: '/work/p', name: 'P', named: true, group: 'g1' });
+  await drain();
+  spacesList.length = 0;
+  runCalls.length = 0;
+  ctx.openParked(kent.projectEntries(null)[0], null, cx);
+  await settle();
+  await drain();
+  assert.equal(runCalls[0][0], 'space.new');
+  assert.equal(runCalls[0][1].folder, '/work/p');
+  assert.equal(runCalls[0][1].name, 'P');
+  assert.deepEqual(kent.projectEntries(null), [], 'reopened folder leaves the drawer');
+  assert.deepEqual(core.getDoc(null).value.in.g1, [spacesList[0].id], 'back in its old group');
+
+  // Top button: active space in default, folded default unfolds, new row below it.
+  spacesList.length = 0;
+  spacesList.push(
+    { id: 'a', machine: null, active: true, folder: '', name: 'A' },
+    { id: 'b', machine: null, active: false, folder: '', name: 'B' },
+  );
+  kent.machineStore(null).data.defaultFolded = true;
+  runCalls.length = 0;
+  ctx.newSpaceHere(cx);
+  await settle();
+  assert.equal(kent.machineStore(null).data.defaultFolded, false, 'top button unfolds folded default');
+  const mv = runCalls.find(([cmd]) => cmd === 'space.move');
+  assert.ok(mv && mv[1].index === 2, 'new space lands below the active one');
+  ctx.creating = { group: 'g1', machine: null };
+  ctx.newSpaceHere(cx);
+  assert.equal(ctx.newSpaceRequests.length, 0, 'top button ignores clicks while the machine is creating');
+  ctx.creating = null;
+}
+
 function testSyncWorkerAdoption() {
   const { kent } = loadKent();
   const makeCx = () => ({
@@ -906,6 +1082,8 @@ async function testWaitGroupDocEventStopsProducer() {
   await testWaitGroupDocEventStopsProducer();
   await testRefreshQueuedWhenEventArrivesDuringPoll();
   await testFoldRenameDeleteIntents();
+  await testDefaultGroupFoldedShapes();
+  await testSpaceCreationPaths();
   await testUnavailableStaysQueued();
   console.log('group sync harness checks passed');
   if (process.argv.includes('--core')) await testRealCoreRpc();

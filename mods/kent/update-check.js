@@ -10,23 +10,22 @@ const REF = "main";
 const MANIFEST = "manifest.json";
 const USER_AGENT = "Kent-Updater";
 
+// --- shared version helpers: keep identical in core.js and update-check.js (scripts/check.py) ---
 function parseVersion(value) {
   const raw = String(value ?? "").trim().replace(/^v/i, "").split("+")[0];
   const dash = raw.indexOf("-");
   const core = dash >= 0 ? raw.slice(0, dash) : raw;
   const pre = dash >= 0 ? raw.slice(dash + 1) : null;
-  return {
-    nums: core.split(".").map((part) => {
-      const n = Number.parseInt(part, 10);
-      return Number.isFinite(n) ? n : 0;
-    }),
-    pre,
-  };
+  const nums = core.split(".").map((part) => {
+    const n = Number.parseInt(part, 10);
+    return Number.isFinite(n) ? n : 0;
+  });
+  return { nums, pre };
 }
 
 function comparePre(a, b) {
   if (a === b) return 0;
-  if (a === null) return 1;
+  if (a === null) return 1; // a release sorts after its pre-releases
   if (b === null) return -1;
   const as = a.split(".");
   const bs = b.split(".");
@@ -39,7 +38,7 @@ function comparePre(a, b) {
       const d = Number(as[i]) - Number(bs[i]);
       if (d !== 0) return d < 0 ? -1 : 1;
     } else if (an !== bn) {
-      return an ? -1 : 1;
+      return an ? -1 : 1; // numeric identifiers sort below alphanumeric ones
     } else if (as[i] !== bs[i]) {
       return as[i] < bs[i] ? -1 : 1;
     }
@@ -50,12 +49,14 @@ function comparePre(a, b) {
 function compareVersions(a, b) {
   const pa = parseVersion(a);
   const pb = parseVersion(b);
-  for (let i = 0; i < Math.max(pa.nums.length, pb.nums.length); i++) {
+  const count = Math.max(pa.nums.length, pb.nums.length);
+  for (let i = 0; i < count; i++) {
     const d = (pa.nums[i] ?? 0) - (pb.nums[i] ?? 0);
     if (d !== 0) return d < 0 ? -1 : 1;
   }
   return comparePre(pa.pre, pb.pre);
 }
+// --- end shared version helpers ---
 
 async function localVersion() {
   const raw = await readTextFile(`${appHome()}/kent-version.json`).catch(() => null);
@@ -68,18 +69,33 @@ async function localVersion() {
   }
 }
 
-async function getText(url) {
-  const response = await fetch(url, { headers: { "User-Agent": USER_AGENT } });
+const REQUEST_TIMEOUT_MS = 15000;
+
+// The mod shell's fetch rejects an AbortSignal option, so cancellation has to
+// come from the view's cx.timer. The underlying request may still finish; its
+// result is ignored once this race has failed.
+function withTimeout(promise, timeout) {
+  if (typeof timeout !== "function") return promise;
+  return Promise.race([
+    promise,
+    timeout(REQUEST_TIMEOUT_MS).then(() => {
+      throw new Error(`GitHub did not answer within ${REQUEST_TIMEOUT_MS / 1000}s.`);
+    }),
+  ]);
+}
+
+async function getText(url, timeout = null) {
+  const response = await withTimeout(fetch(url, { headers: { "User-Agent": USER_AGENT } }), timeout);
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
   return response.text();
 }
 
-async function remoteManifest() {
+async function remoteManifest(timeout = null) {
   let ref = REF;
   try {
-    const response = await fetch(`https://api.github.com/repos/${REPO}/commits/${REF}`, {
+    const response = await withTimeout(fetch(`https://api.github.com/repos/${REPO}/commits/${REF}`, {
       headers: { "User-Agent": USER_AGENT, "Accept": "application/vnd.github+json" },
-    });
+    }), timeout);
     if (response.ok) {
       const data = await response.json().catch(() => null);
       if (data?.sha) ref = String(data.sha);
@@ -88,8 +104,8 @@ async function remoteManifest() {
     ref = REF;
   }
   let raw = null;
-  if (ref !== REF) raw = await getText(`https://raw.githubusercontent.com/${REPO}/${ref}/${MANIFEST}`).catch(() => null);
-  if (!raw) raw = await getText(`https://raw.githubusercontent.com/${REPO}/${REF}/${MANIFEST}?t=${Date.now()}`);
+  if (ref !== REF) raw = await getText(`https://raw.githubusercontent.com/${REPO}/${ref}/${MANIFEST}`, timeout).catch(() => null);
+  if (!raw) raw = await getText(`https://raw.githubusercontent.com/${REPO}/${REF}/${MANIFEST}?t=${Date.now()}`, timeout);
   const manifest = JSON.parse(raw);
   if (!manifest || typeof manifest !== "object" || typeof manifest.version !== "string" || !Array.isArray(manifest.files)) {
     throw new Error("manifest.json is invalid");
@@ -105,11 +121,11 @@ function appVersion() {
   }
 }
 
-export async function checkKentUpdate() {
+export async function checkKentUpdate(timeout = null) {
   const current = await localVersion();
   let remote;
   try {
-    remote = await remoteManifest();
+    remote = await remoteManifest(timeout);
   } catch (error) {
     const info = { status: "error", error: String(error?.message ?? error), currentVersion: current, checkedAt: Date.now() };
     setShared("kent.update", info);

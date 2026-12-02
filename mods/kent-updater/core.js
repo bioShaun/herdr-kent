@@ -1,5 +1,6 @@
 // Pure helpers for the Kent updater: no Herdr imports, so they can be tested
-// with Node and shared by the installer and the sidebar's update check.
+// with Node. Mods load separately, so the version helpers below are duplicated
+// verbatim in mods/kent/update-check.js; scripts/check.py fails when they drift.
 
 // The files an update may touch. mods/kent-updater is the bootstrap: it is
 // deliberately not in this list, so a broken Kent release cannot break the
@@ -25,6 +26,7 @@ export function validVersion(value) {
   return typeof value === "string" && /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(value);
 }
 
+// --- shared version helpers: keep identical in core.js and update-check.js (scripts/check.py) ---
 function parseVersion(value) {
   const raw = String(value ?? "").trim().replace(/^v/i, "").split("+")[0];
   const dash = raw.indexOf("-");
@@ -60,7 +62,7 @@ function comparePre(a, b) {
   return 0;
 }
 
-export function compareVersions(a, b) {
+function compareVersions(a, b) {
   const pa = parseVersion(a);
   const pb = parseVersion(b);
   const count = Math.max(pa.nums.length, pb.nums.length);
@@ -70,6 +72,8 @@ export function compareVersions(a, b) {
   }
   return comparePre(pa.pre, pb.pre);
 }
+// --- end shared version helpers ---
+export { compareVersions };
 
 export function validateManifest(manifest) {
   const problems = [];

@@ -4,7 +4,9 @@
 Herdr installs each mod from its own directory, so both mods keep their own
 copy of icon-chip.js and icon-metrics.js. icon-metrics.js is regenerated into
 both places at once; icon-chip.js is maintained by hand and can drift. This
-script fails when the pairs differ, validates the JSON files and the manifest, and runs
+script fails when the pairs differ, validates the JSON files and the manifest,
+checks the updater's version helpers stay identical in core.js and
+update-check.js, and runs
 `herdr-app check` on disposable copies of all mods when the binary is
 available. The copies keep Herdr's generated editor files out of the repository.
 
@@ -43,6 +45,33 @@ GENERATED_JSON = [
     ROOT / "mods" / "kent-agents" / "jsconfig.json",
 ]
 MODS = ["kent", "kent-agents", "kent-updater"]
+# Mods load separately, so the sidebar's update check keeps a verbatim copy of
+# the updater's version helpers. The marked block must stay identical.
+VERSION_BLOCK_START = "// --- shared version helpers: keep identical in core.js and update-check.js (scripts/check.py) ---"
+VERSION_BLOCK_END = "// --- end shared version helpers ---"
+VERSION_COPIES = [
+    ROOT / "mods" / "kent-updater" / "core.js",
+    ROOT / "mods" / "kent" / "update-check.js",
+]
+
+
+def version_block(path):
+    text = path.read_text(encoding="utf-8")
+    start = text.find(VERSION_BLOCK_START)
+    end = text.find(VERSION_BLOCK_END)
+    if start == -1 or end == -1 or end < start:
+        return None
+    return text[start + len(VERSION_BLOCK_START):end]
+
+
+def check_version_helpers():
+    blocks = [(path, version_block(path)) for path in VERSION_COPIES]
+    missing = [str(path.relative_to(ROOT)) for path, block in blocks if block is None]
+    if missing:
+        return [f"shared version helpers: missing marker block in {', '.join(missing)}"]
+    if blocks[0][1] != blocks[1][1]:
+        return ["shared version helpers: core.js and update-check.js differ; copy the marked block from mods/kent-updater/core.js"]
+    return []
 
 
 def check_pairs():
@@ -147,7 +176,7 @@ def main():
     if args.sync:
         return sync()
 
-    problems = check_pairs() + check_json() + check_manifest()
+    problems = check_pairs() + check_json() + check_manifest() + check_version_helpers()
     if not args.no_herdr:
         problems += check_mods()
     if problems:

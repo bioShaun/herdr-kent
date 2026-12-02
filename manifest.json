@@ -46,8 +46,8 @@
     },
     {
       "path": "mods/kent/main.js",
-      "sha256": "2b9e562126da70bd960be729679b8910c969ba63ff4ef787e47110484c331e85",
-      "size": 151295
+      "sha256": "d6d42a9919e689e55965dc0e7e4deb9bb6486b0258ed500032fe5bbaca3182f5",
+      "size": 154720
     },
     {
       "path": "mods/kent/mod.json",
@@ -56,8 +56,8 @@
     },
     {
       "path": "mods/kent/update-check.js",
-      "sha256": "61f1f47a508c58673b860579c6e935b5c3670e887bdf4ff115ea7c5ef7c2b1b8",
-      "size": 4701
+      "sha256": "7baba6470454bf1b2629822e6c522747e12057fffbdee6f7f098740f7619469c",
+      "size": 5587
     }
   ],
   "deleted": []

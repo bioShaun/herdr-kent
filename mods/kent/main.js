@@ -138,17 +138,31 @@ const normPath = (path) => (typeof path === "string" ? path.replace(/\\/g, "/").
 const projectKeyOf = (machine, folder) => `${machine ?? ""}\u0000${normPath(folder)}`;
 const projectTail = (folder) => base(String(folder ?? "").replace(/\\/g, "/")) || folder;
 
+// The drawer is read on every render; reparse only when the stored text changed.
+// Callers must not mutate the returned object — writeProjectCache copies it.
+let projectsRaw = null;
+let projectsCache = {};
 function readProjects() {
-  try {
-    const raw = JSON.parse(localStorage.getItem(PROJECTS_KEY) ?? "{}");
-    return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
-  } catch {
-    return {};
+  const raw = localStorage.getItem(PROJECTS_KEY) ?? "{}";
+  if (raw !== projectsRaw) {
+    projectsRaw = raw;
+    try {
+      const parsed = JSON.parse(raw);
+      projectsCache = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+    } catch {
+      projectsCache = {};
+    }
   }
+  return projectsCache;
 }
 
 function writeProjects(data) {
-  try { localStorage.setItem(PROJECTS_KEY, JSON.stringify(data)); } catch {}
+  try {
+    const raw = JSON.stringify(data);
+    localStorage.setItem(PROJECTS_KEY, raw);
+    projectsRaw = raw;
+    projectsCache = data;
+  } catch {}
 }
 
 function cleanProject(p) {
@@ -206,9 +220,10 @@ function writeProjectCache(machine, list) {
   const key = machine ?? "";
   const clean = projectList(list);
   if (JSON.stringify(all[key] ?? []) === JSON.stringify(clean)) return;
-  if (clean.length) all[key] = clean;
-  else delete all[key];
-  writeProjects(all);
+  const next = { ...all };
+  if (clean.length) next[key] = clean;
+  else delete next[key];
+  writeProjects(next);
 }
 
 // Closing a space leaves a drawer rather than a hole. The newest closes first,
@@ -1437,11 +1452,16 @@ function queueNewSpaceInGroup(id, machine = null) {
 }
 
 function defaultGroupFor(machine, data) {
+  // machineStore().data keeps defaultFolded as a boolean; readStore() keeps a
+  // map keyed by machine. Both shapes reach this helper.
+  const folded = typeof data.defaultFolded === "boolean"
+    ? data.defaultFolded
+    : Boolean(data.defaultFolded?.[machine ?? ""]);
   return {
     id: DEFAULT_GROUP,
     name: "default",
     machine: machine ?? null,
-    folded: Boolean(data.defaultFolded?.[machine ?? ""]),
+    folded,
     virtual: true,
   };
 }
@@ -1564,6 +1584,7 @@ export default class Spaces extends View {
     this.filterInput.on("focus", (_e, cx) => { this.filterFocused = true; cx.notify(); });
     this.filterInput.on("blur", (_e, cx) => { this.filterFocused = false; cx.notify(); });
     this.notice = null;
+    this.creating = null;
     const firstLook = Date.now();
     for (const space of spaces()) this.known.set(space.id, this.knownSpace(space, firstLook));
     this.lastActive = spaces().find((space) => space.active)?.id ?? null;
@@ -1603,7 +1624,7 @@ export default class Spaces extends View {
       // Read-only: a tiny manifest on GitHub, every six hours. The chip and the
       // notification open kent-updater; this mod never writes installed files.
       const checkUpdate = (cx) => cx.spawn(async (cx) => {
-        try { await checkKentUpdate(); } catch {}
+        try { await checkKentUpdate((ms) => new Promise((resolve) => { cx.timer.after(ms, resolve); })); } catch {}
         cx.notify();
       });
       checkUpdate(cx);
@@ -2358,8 +2379,20 @@ export default class Spaces extends View {
     enqueueGroupOp(machine, { type: "fold", id, folded: Boolean(folded) }, { label: "fold group" });
   }
 
-  createdSpace(before, machine) {
-    const created = spaces().filter((space) => !before.has(space.id) && (space.machine ?? null) === (machine ?? null));
+  createdSpace(before, request) {
+    const machine = request.machine ?? null;
+    const created = spaces().filter((space) => !before.has(space.id) && (space.machine ?? null) === machine);
+    // Another client can open a space on the same machine while this one waits;
+    // a requested folder or name identifies ours better than "the newest one".
+    if (request.folder) {
+      const folder = normPath(request.folder);
+      const hit = created.find((space) => normPath(space.folder) === folder);
+      if (hit) return hit;
+    }
+    if (request.name) {
+      const hit = created.find((space) => space.name === request.name);
+      if (hit) return hit;
+    }
     return created.find((space) => space.active) ?? created.at(-1) ?? null;
   }
 
@@ -2368,6 +2401,7 @@ export default class Spaces extends View {
   newSpaceHere(cx) {
     const active = spaces().find((space) => space.active);
     const machine = active?.machine ?? null;
+    if (this.creatingFor(machine)) return;
     const data = readStore();
     const memberGroup = active ? this.groupOf(active.id, machine, data) : null;
     const group = memberGroup
@@ -2379,29 +2413,33 @@ export default class Spaces extends View {
 
   async createSpaceInGroup(request, cx) {
     beginSpaceCreation(request.machine);
+    this.creating = request;
+    cx.notify();
     try {
       const before = new Set(spaces().map((space) => space.id));
       const args = { machine: request.machine ?? "", focus: true };
       if (request.folder) args.folder = request.folder;
       if (request.name) args.name = request.name;
       run("space.new", args);
-      let created = this.createdSpace(before, request.machine);
+      let created = this.createdSpace(before, request);
       // The document usually changes after the initiating event returns, not inside it.
       // Wait on GPUI's foreground executor; setTimeout is not available to mods.
       for (let attempt = 0; !created && attempt < 50; attempt += 1) {
         await cx.sleep(100);
-        created = this.createdSpace(before, request.machine);
+        created = this.createdSpace(before, request);
       }
       if (!created) {
-        if (request.notice) this.showNotice(request.notice, cx);
+        this.showNotice(request.notice ?? "Couldn't create the new space.", cx);
         return;
       }
-      this.assignToGroup(created.id, request.group, request.afterId ?? null, true);
+      // A brand-new space is in no group; default membership needs no write.
+      if (request.group != null) this.assignToGroup(created.id, request.group, request.afterId ?? null, true);
       if (request.group == null && request.afterId) {
         const target = spaces().findIndex((space) => space.id === request.afterId);
         const made = spaces().findIndex((space) => space.id === created.id);
         if (target >= 0 && made >= 0) {
-          const dest = target + 2;
+          const adj = made < target ? target - 1 : target;
+          const dest = adj + 2;
           if (dest !== made + 1) run("space.move", { id: created.id, index: dest });
         }
       }
@@ -2409,7 +2447,9 @@ export default class Spaces extends View {
       if (request.unfold) this.setGroupFolded(request.group ?? DEFAULT_GROUP, request.machine, false);
       cx.notify();
     } finally {
+      this.creating = null;
       endSpaceCreation(request.machine);
+      cx.notify();
     }
   }
 
@@ -2421,22 +2461,30 @@ export default class Spaces extends View {
     });
   }
 
+  // Queued or in-flight creations for a machine; `group` narrows to one group
+  // (null = default), undefined means any. The headers draw a spinner from it.
+  creatingFor(machine, group = undefined) {
+    const pending = [...(this.newSpaceRequests ?? []), ...(this.creating ? [this.creating] : [])];
+    return pending.some((r) => (r.machine ?? null) === (machine ?? null)
+      && (group === undefined || (r.group ?? null) === (group ?? null)));
+  }
+
   // Space creation does not return the new id. Serialize requests so a quick
   // second click cannot make two pending creations race for the same diff.
   newSpaceInGroup(g, machine = g.machine ?? null, cx, options = {}) {
-    if (g.virtual && !options.folder && !options.name && !options.afterId) {
-      run("space.new", { machine: machine ?? "", focus: true });
-      if (g.folded) this.setGroupFolded(g.id, machine, false);
-      return;
-    }
+    machine = machine ?? null;
+    // A plain click while the same target is already creating would queue a
+    // duplicate; a requested folder/name (Parked) is a deliberate new space.
+    if (!options.folder && !options.name && this.creatingFor(machine, g.virtual ? null : g.id)) return;
     const request = {
       group: g.virtual ? null : g.id,
-      machine: machine ?? null,
+      machine,
       unfold: Boolean(g.folded),
       ...options,
     };
     this.newSpaceRequests ??= [];
     this.newSpaceRequests.push(request);
+    cx.notify();
     if (this.newSpaceWorker) return;
     this.newSpaceWorker = true;
     cx.spawn(async (cx) => {
@@ -2700,6 +2748,7 @@ export default class Spaces extends View {
   groupHead(g, members, machine, t, total = members.length) {
     const counts = { working: 0, blocked: 0, done: 0 };
     for (const r of members) if (counts[r.w.status] !== undefined) counts[r.w.status] += 1;
+    const busy = this.creatingFor(machine, g.virtual ? null : g.id);
     const sameMachine = (this.overGroupMachine ?? null) === (machine ?? null);
     // A ring that shows at once flickers under every glance a drag takes across a
     // header on its way past; hold still on it for a moment and it is a target.
@@ -2779,17 +2828,21 @@ export default class Spaces extends View {
         .child(total !== members.length ? `${members.length}/${total}` : String(members.length)))
       .child(div().id(`kent-group-new-${machine ?? "local"}-${g.id}`).size(20).flex_none().flex().items_center().justify_center().rounded(5)
         .text_color(t.dim)
-        .cursor_pointer()
-        .hover((s) => s.bg(t.hover).text_color(t.foreground))
-        .tooltip(`New space in ${g.name}`)
-        .on_click((_e, cx) => {
-          cx.stop_propagation();
-          const active = spaces().find((s) => s.active && (s.machine ?? null) === (machine ?? null));
-          const store = readStore();
-          const anchored = active && this.groupOf(active.id, machine, store) === (g.virtual ? null : g.id);
-          this.newSpaceInGroup(g, machine, cx, anchored ? { afterId: active.id } : {});
-        })
-        .child(svg("mods/workspace-chrome/plus.svg").size(10)))
+        .when(busy, (el) => el
+          .tooltip("Creating a space…")
+          .child(svg("mods/workspace-chrome/spinner.svg").size(10).flex_none().text_color(t.working).spin(900)))
+        .when(!busy, (el) => el
+          .cursor_pointer()
+          .hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .tooltip(`New space in ${g.name}`)
+          .on_click((_e, cx) => {
+            cx.stop_propagation();
+            const active = spaces().find((s) => s.active && (s.machine ?? null) === (machine ?? null));
+            const store = readStore();
+            const anchored = active && this.groupOf(active.id, machine, store) === (g.virtual ? null : g.id);
+            this.newSpaceInGroup(g, machine, cx, anchored ? { afterId: active.id } : {});
+          })
+          .child(svg("mods/workspace-chrome/plus.svg").size(10))))
       .child(svg(`mods/workspace-chrome/chevron-${g.folded ? "right" : "down"}.svg`).size(10).flex_none().text_color(t.dim));
   }
 
@@ -3039,18 +3092,30 @@ export default class Spaces extends View {
               .tooltip("New group")
               .on_click((_e, cx) => { cx.stop_propagation(); this.openGroupPrompt(m); })
               .child(svg("mods/workspace-chrome/folder-plus.svg").size(11)))
-            .child(div().id(`machine-add-${m ?? "local"}`).size(20).flex_none().flex().items_center().justify_center().rounded(5).hover(s => s.bg(t.hover).text_color(t.foreground))
-              .tooltip("New space")
-              .on_click((_e, cx) => { cx.stop_propagation(); this.newSpaceInGroup(defaultGroupFor(m, machineStore(m).data), m, cx); })
-              .child(svg("mods/workspace-chrome/plus.svg").size(11))))
+            .child(div().id(`machine-add-${m ?? "local"}`).size(20).flex_none().flex().items_center().justify_center().rounded(5)
+              .when(this.creatingFor(m, null), (el) => el
+                .tooltip("Creating a space…")
+                .child(svg("mods/workspace-chrome/spinner.svg").size(11).flex_none().text_color(t.working).spin(900)))
+              .when(!this.creatingFor(m, null), (el) => el
+                .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                .tooltip("New space")
+                .on_click((_e, cx) => { cx.stop_propagation(); this.newSpaceInGroup(defaultGroupFor(m, machineStore(m).data), m, cx); })
+                .child(svg("mods/workspace-chrome/plus.svg").size(11)))))
           .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(11).flex_none()));
+      const emptyBusy = this.creatingFor(m, null);
       const empty = h_flex().id(`machine-new-${m ?? "local"}`).h(28).flex_none().px(collapsed ? 0 : 8).gap(7).items_center().rounded(7)
         .text_size(12).text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground))
         .on_click((_e, cx) => this.newSpaceInGroup(defaultGroupFor(m, machineStore(m).data), m, cx))
-        .when(collapsed, el => el.w(RAIL_CELL).rounded(6).justify_center().tooltip(`New space on ${m ?? "this computer"}`)
+        .when(collapsed, el => el.w(RAIL_CELL).rounded(6).justify_center().tooltip(emptyBusy ? "Creating a space…" : `New space on ${m ?? "this computer"}`)
           .child(h_flex().size(18).rounded(5).border_1().border_color(t.dim).items_center().justify_center()
-            .child(svg("mods/workspace-chrome/plus.svg").size(10))))
-        .when(!collapsed, el => el.child(svg("mods/workspace-chrome/plus.svg").size(12)).child("New space there"));
+            .child(emptyBusy
+              ? svg("mods/workspace-chrome/spinner.svg").size(10).flex_none().text_color(t.working).spin(900)
+              : svg("mods/workspace-chrome/plus.svg").size(10))))
+        .when(!collapsed, el => el
+          .child(emptyBusy
+            ? svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)
+            : svg("mods/workspace-chrome/plus.svg").size(12))
+          .child(emptyBusy ? "Creating…" : "New space there"));
       if (!collapsed && rebuilt) {
         this.machineHeadAt.set(m ?? "", before);
         before += 1;
@@ -3279,7 +3344,7 @@ export default class Spaces extends View {
     // tree row's indent and branch (43), the name (a 13px glyph, 7.8 Latin or 13 CJK)
     // and the gap after it. Less than TAIL_MIN left, and the text is left out.
     const room = (this.sidePx ?? 268) - 83 - (tree ? 43 : 0) - textPx(name) - 8;
-    const where = room < TAIL_MIN ? "" : [repo, branch].filter(Boolean).join(" \u00b7 ");
+    const tail = room < TAIL_MIN ? "" : [repo, branch].filter(Boolean).join(" \u00b7 ");
     const marks = [g.ahead > 0 ? `\u2191${g.ahead}` : "", g.behind > 0 ? `\u2193${g.behind}` : ""].filter(Boolean);
     return h_flex()
       .flex_1()
@@ -3289,7 +3354,7 @@ export default class Spaces extends View {
       .items_center()
       .text_size(11.5)
       .text_color(t.dim)
-      .when(Boolean(where), (el) => el.child(div().min_w(0).truncate().child(where)))
+      .when(Boolean(tail), (el) => el.child(div().min_w(0).truncate().child(tail)))
       .when(g.ahead > 0, (el) => el.child(div().flex_none().text_color(t.ansi2).child(`\u2191${g.ahead}`)))
       .when(g.behind > 0, (el) => el.child(div().flex_none().text_color(t.ansi1).child(`\u2193${g.behind}`)));
   }
@@ -3511,8 +3576,11 @@ export default class Spaces extends View {
             .tooltip("New group")
             .on_click(() => this.openGroupPrompt(sp.find((space) => space.active)?.machine ?? null)).child(svg("mods/workspace-chrome/folder-plus.svg").size(13))))
           .child(div().id("space-new").size(26).flex_none().flex().items_center().justify_center().rounded(6).hover(s => s.bg(t.hover).text_color(t.foreground))
-            .tooltip("New space")
-            .on_click((_e, cx) => { cx.stop_propagation(); this.newSpaceHere(cx); }).child(svg("mods/workspace-chrome/plus.svg").size(14)))))
+            .tooltip(this.creatingFor(sp.find((space) => space.active)?.machine ?? null) ? "Creating a space…" : "New space")
+            .on_click((_e, cx) => { cx.stop_propagation(); this.newSpaceHere(cx); })
+            .child(this.creatingFor(sp.find((space) => space.active)?.machine ?? null)
+              ? svg("mods/workspace-chrome/spinner.svg").size(14).flex_none().text_color(t.working).spin(900)
+              : svg("mods/workspace-chrome/plus.svg").size(14)))))
       .when(!collapsed && this.filtering, (el) => el.child(h_flex()
         .id("kent-filter")
         .h(30)
