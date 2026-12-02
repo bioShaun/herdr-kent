@@ -91,9 +91,8 @@ harness 配套改动：`loadKent` 支持 `runImpl`（捕获 `space.new`/`space.m
 ## 六、发版注意事项
 
 - 本轮改动涉及 manifest 管理的 `mods/kent/main.js` 与 `mods/kent/update-check.js`，哈希已重新生成，CI `--check` 通过。`mods/kent-updater/core.js` 是引导器的一部分，不在 manifest 内，随安装脚本分发。
-- **版本未升**（仍 1.3.0）。已安装用户收不到这些修复——更新器按版本号判断。发布时：
+- **已发版 1.3.1**（本轮修复随该版本推送）。已安装客户端最迟 6 小时内的只读检查会看到提示，点开后在 kent-updater 窗口手动确认安装。发版命令留档：
   ```sh
-  python3 scripts/build-manifest.py --version 1.3.1 --notes "Fix folded-default creation; creation progress spinner and failure notice; update-check timeout"
+  python3 scripts/build-manifest.py --version 1.3.1 --notes "Fix folded-default creation; creation spinner, dedup and failure notices; update-check timeout"
   ```
-  然后提交 `manifest.json`。
 - 注意：`core.js` 的导出形式变了（`export { compareVersions }`），但引导器不参与自更新，已安装的旧引导器不受影响；新装/手动复制时三个 mod 一起更新即可。
