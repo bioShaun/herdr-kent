@@ -262,12 +262,46 @@ async function testRollback() {
   }
 }
 
+async function testDeletedFiles() {
+  const oldFiles = { "layouts/kent.json": "{\"old\":true}\n", "mods/kent/main.js": "// old\n", "mods/kent/mod.json": "{}\n", "mods/kent-agents/main.js": "// old agents\n", "mods/kent/retired.js": "// retired\n" };
+  const newFiles = { ...oldFiles };
+  delete newFiles["mods/kent/retired.js"];
+  const h = await harness({ manifestFiles: newFiles, oldFiles });
+  try {
+    const remote = await h.context.fetchRemoteManifest();
+    remote.manifest.deleted = ["mods/kent/retired.js"];
+    const result = await h.context.installUpdate(remote, () => {});
+    assert.strictEqual(result.removed, 1);
+    await assert.rejects(() => fs.readFile(path.join(h.home, "mods/kent/retired.js")), /ENOENT/);
+    assert.deepStrictEqual(await fs.readdir(path.join(h.home, "data/kent-update")), [], "the staging directory is cleaned up");
+  } finally {
+    await h.cleanup();
+  }
+}
+
+async function testRollbackRemovesNewFiles() {
+  const oldFiles = { "layouts/kent.json": "{\"old\":true}\n", "mods/kent/main.js": "// old\n", "mods/kent/mod.json": "{}\n", "mods/kent-agents/main.js": "// old agents\n" };
+  const newFiles = { ...oldFiles, "mods/kent/new-file.js": "// new file\n", "mods/kent-agents/main.js": "// new agents\n" };
+  const h = await harness({ manifestFiles: newFiles, oldFiles, failWritePath: "mods/kent-agents/main.js" });
+  try {
+    const remote = await h.context.fetchRemoteManifest();
+    await assert.rejects(() => h.context.installUpdate(remote, () => {}), /rolled back/);
+    await assert.rejects(() => fs.readFile(path.join(h.home, "mods/kent/new-file.js")), /ENOENT/, "a rollback removes files the update created");
+    assert.strictEqual(await fs.readFile(path.join(h.home, "mods/kent/main.js"), "utf8"), "// old\n");
+    assert.strictEqual(JSON.parse(await fs.readFile(path.join(h.home, "kent-version.json"), "utf8")).version, "0.9.0");
+  } finally {
+    await h.cleanup();
+  }
+}
+
 (async () => {
   await testCore();
   await testInstallSuccess();
   await testHashMismatch();
   await testCheckFailure();
   await testRollback();
+  await testDeletedFiles();
+  await testRollbackRemovesNewFiles();
   if (childProcess.spawnSync("herdr-app", ["--version"]).status === 0) {
     await testRealStaging();
   } else {

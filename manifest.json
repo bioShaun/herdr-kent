@@ -46,8 +46,8 @@
     },
     {
       "path": "mods/kent/main.js",
-      "sha256": "d6d42a9919e689e55965dc0e7e4deb9bb6486b0258ed500032fe5bbaca3182f5",
-      "size": 154720
+      "sha256": "38f0e79bcfc4090015b61df51669d924c765d54933a6d40e3e1d5649419fd4f1",
+      "size": 154929
     },
     {
       "path": "mods/kent/mod.json",

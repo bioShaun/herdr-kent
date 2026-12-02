@@ -1060,9 +1060,11 @@ async function waitGroupDocEvent() {
     ].join("\n");
     r = await exec("powershell", ["-NoProfile", "-Command", command], { timeout: EVENTS_WAIT });
   } else {
-    // `sh` waits for every process in a pipeline, so letting awk exit after a
-    // matching line would keep `hc` alive until it next writes. Run the
-    // producer against a FIFO instead and stop it once awk has the line.
+    // `sh` waits for every process in a pipeline, so letting the reader exit
+    // after a matching line would keep `hc` alive until it next writes. Run the
+    // producer against a FIFO instead and stop it once a line is in hand. The
+    // shell's read builtin consumes one byte at a time, unlike awk, which
+    // buffers pipe input until EOF on mawk (the default awk on Debian/Ubuntu).
     const script = [
       `d=$(mktemp -d) || exit 1`,
       `pid=`,
@@ -1074,14 +1076,16 @@ async function waitGroupDocEvent() {
       `mkfifo "$d/events" || exit 1`,
       `hc events --doc ${JSON.stringify(doc)} --json 2>"$d/err" >"$d/events" &`,
       `pid=$!`,
-      `awk 'BEGIN { first = 1; hit = 0 }`,
-      `{`,
-      `  if (first) { first = 0; next }`,
-      `  if ($0 ~ /"method"[[:space:]]*:[[:space:]]*"missed"/) { print; hit = 1; exit }`,
-      `  if ($0 ~ /"method"[[:space:]]*:[[:space:]]*"event"/ && $0 ~ /"type"[[:space:]]*:[[:space:]]*"doc"/) { print; hit = 1; exit }`,
-      `}`,
-      `END { exit (hit ? 0 : 1) }' < "$d/events"`,
-      `hit=$?`,
+      `hit=1`,
+      `first=1`,
+      `while IFS= read -r line || [ -n "$line" ]; do`,
+      `  if [ "$first" = 1 ]; then first=0; continue; fi`,
+      `  flat=$(printf '%s' "$line" | tr -d '[:space:]')`,
+      `  case "$flat" in`,
+      `    *'"method":"missed"'*) printf '%s\\n' "$line"; hit=0; break ;;`,
+      `    *'"method":"event"'*'"type":"doc"'*) printf '%s\\n' "$line"; hit=0; break ;;`,
+      `  esac`,
+      `done < "$d/events"`,
       `kill "$pid" 2>/dev/null`,
       `wait "$pid" 2>/dev/null`,
       `pid=`,

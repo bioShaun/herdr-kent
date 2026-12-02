@@ -184,8 +184,17 @@ async function checkStagedMods(stageRoot, log) {
   }
 }
 
+async function pathExists(path) {
+  try {
+    await fs.access(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function removePath(path) {
-  if (!(await fs.exists(path))) return;
+  if (!(await pathExists(path))) return;
   try {
     const entries = await fs.readdir(path, { withFileTypes: true });
     for (const entry of entries) {
