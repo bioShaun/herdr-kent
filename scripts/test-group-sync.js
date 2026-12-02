@@ -519,8 +519,10 @@ async function testSpaceCreationPaths() {
   let nextId = 0;
   let insert = 'push';
   let createOnRun = true;
+  let onSpaceNew = null;
   const runImpl = (cmd, args) => {
     runCalls.push([cmd, args]);
+    if (cmd === 'space.new' && onSpaceNew) onSpaceNew();
     if (cmd === 'space.new' && createOnRun) {
       const space = { id: `n${++nextId}`, name: args.name ?? 'fresh', named: Boolean(args.name), folder: args.folder ?? '', machine: args.machine || null, active: true };
       if (insert === 'unshift') spacesList.unshift(space);
@@ -647,6 +649,49 @@ async function testSpaceCreationPaths() {
   assert.equal(runCalls[0][1].name, 'P');
   assert.deepEqual(kent.projectEntries(null), [], 'reopened folder leaves the drawer');
   assert.deepEqual(core.getDoc(null).value.in.g1, [spacesList[0].id], 'back in its old group');
+
+  // A competing space can appear before the requested one, even with the
+  // same display name. Only the requested folder may affect the shared document.
+  createOnRun = false;
+  const delayed = { id: 'wanted', machine: null, folder: '/work/race/', name: 'Race', active: false };
+  const wrong = { id: 'wrong', machine: null, folder: '/work/other', name: 'Race', active: true };
+  const wrongMachine = { ...delayed, id: 'elsewhere', machine: 'remote' };
+  const duplicate = { ...delayed, id: 'also-wanted' };
+  for (const [index, { arrivals, late, expected }] of [
+    { arrivals: [wrong, wrongMachine], late: delayed, expected: 'wanted' },
+    { arrivals: [wrong, wrongMachine], late: null, expected: null },
+    { arrivals: [delayed, duplicate], late: null, expected: null },
+  ].entries()) {
+    const fresh = (space) => ({ ...space, id: `${space.id}-${index}` });
+    runCalls.length = 0;
+    ctx.notice = null;
+    kent.enqueueGroupOp(null, { type: 'fold', id: 'g1', folded: true }, { label: 'fold' });
+    kent.rememberProject({ machine: null, folder: '/work/race', name: 'Race', named: true, group: 'g1' });
+    await drain();
+    const membersBefore = [...(core.getDoc(null).value.in.g1 ?? [])];
+    let waits = 0;
+    onSpaceNew = () => spacesList.push(...arrivals.map(fresh));
+    cx.sleep = async () => {
+      waits += 1;
+      assert.ok(kent.projectEntries(null).some((p) => p.folder === '/work/race'), 'Parked stays until a matching space is confirmed');
+      assert.equal(kent.readStore().groups.find((x) => x.id === 'g1').folded, true, 'no early unfold');
+      assert.deepEqual(core.getDoc(null).value.in.g1 ?? [], membersBefore, 'no early group write');
+      if (waits === 1 && late) spacesList.push(fresh(late));
+    };
+    ctx.openParked(kent.projectEntries(null)[0], null, cx);
+    await settle();
+    await drain();
+    const document = core.getDoc(null).value;
+    assert.equal(runCalls.filter(([cmd]) => cmd === 'space.new').length, 1);
+    assert.equal(waits, expected ? 1 : 50, 'wait for a unique same-machine folder match');
+    assert.deepEqual(document.in.g1 ?? [], expected ? [...membersBefore, `${expected}-${index}`] : membersBefore);
+    assert.equal(document.groups.find((x) => x.id === 'g1').folded, !expected);
+    assert.equal(kent.projectEntries(null).some((p) => p.folder === '/work/race'), !expected);
+    if (!expected) assert.match(ctx.notice?.text ?? '', /Couldn't reopen Race/);
+  }
+  cx.sleep = async () => {};
+  onSpaceNew = null;
+  createOnRun = true;
 
   // Top button: active space in default, folded default unfolds, new row below it.
   spacesList.length = 0;
