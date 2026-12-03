@@ -110,6 +110,19 @@ async function harness({ manifestFiles, oldFiles, failCheck = false, failWritePa
   const oldLocal = JSON.stringify({ version: "0.9.0", files: [], deleted: [] }, null, 2) + "\n";
   await fs.writeFile(path.join(home, "kent-version.json"), oldLocal);
 
+  // Mirror the mod shell's fs/promises subset, not Node's: it has exists() but
+  // no access(), and that gap once shipped an updater that could not clean up.
+  const shellFs = {
+    readFile: fs.readFile,
+    writeFile: fs.writeFile,
+    readdir: fs.readdir,
+    exists: async (file) => {
+      try { await fs.access(file); return true; } catch { return false; }
+    },
+    unlink: fs.unlink,
+    rmdir: fs.rmdir,
+    mkdir: fs.mkdir,
+  };
   const updaterSource = stripExports(await fs.readFile(UPDATER, "utf8"));
   const context = {
     console, Math, Number, JSON, String, Array, Object, Set, Map, Promise, Date,
@@ -123,7 +136,7 @@ async function harness({ manifestFiles, oldFiles, failCheck = false, failWritePa
     updates: () => ({ app: { version: "0.1.18" } }),
     setShared: (key, value) => { shared[key] = value; return null; },
     notify: () => "id",
-    fs,
+    fs: shellFs,
     canonicalText: core.canonicalText,
     compareVersions: core.compareVersions,
     managedPath: core.managedPath,
@@ -247,6 +260,40 @@ async function testRealStaging() {
   }
 }
 
+async function testCancel() {
+  const oldFiles = { "layouts/kent.json": "{\"old\":true}\n", "mods/kent/main.js": "// old\n", "mods/kent/mod.json": "{}\n", "mods/kent-agents/main.js": "// old agents\n" };
+  const newFiles = { ...oldFiles, "mods/kent/main.js": "// new\n", "mods/kent-agents/main.js": "// new agents\n" };
+  const h = await harness({ manifestFiles: newFiles, oldFiles });
+  try {
+    const remote = await h.context.fetchRemoteManifest();
+    const control = { cancelled: false };
+    await assert.rejects(
+      () => h.context.installUpdate(remote, (line) => {
+        if (line.startsWith("Downloaded ")) control.cancelled = true;
+      }, null, control),
+      /cancelled/,
+    );
+    assert.strictEqual(await fs.readFile(path.join(h.home, "mods/kent/main.js"), "utf8"), "// old\n");
+    assert.strictEqual(JSON.parse(await fs.readFile(path.join(h.home, "kent-version.json"), "utf8")).version, "0.9.0");
+    assert.deepStrictEqual(await fs.readdir(path.join(h.home, "data/kent-update")).catch(() => []), [], "a cancelled install leaves no staging directory");
+  } finally {
+    await h.cleanup();
+  }
+}
+
+async function testCancelBeforeStart() {
+  const oldFiles = { "layouts/kent.json": "{\"old\":true}\n", "mods/kent/main.js": "// old\n", "mods/kent/mod.json": "{}\n", "mods/kent-agents/main.js": "// old agents\n" };
+  const h = await harness({ manifestFiles: oldFiles, oldFiles });
+  try {
+    const remote = await h.context.fetchRemoteManifest();
+    await assert.rejects(() => h.context.installUpdate(remote, () => {}, null, { cancelled: true }), /cancelled/);
+    assert.strictEqual(JSON.parse(await fs.readFile(path.join(h.home, "kent-version.json"), "utf8")).version, "0.9.0");
+    assert.deepStrictEqual(h.writes, [], "an install cancelled before it starts writes nothing");
+  } finally {
+    await h.cleanup();
+  }
+}
+
 async function testRollback() {
   const oldFiles = { "layouts/kent.json": "{\"old\":true}\n", "mods/kent/main.js": "// old\n", "mods/kent/mod.json": "{}\n", "mods/kent-agents/main.js": "// old agents\n" };
   const newFiles = { ...oldFiles, "mods/kent/main.js": "// new\n", "mods/kent-agents/main.js": "// new agents\n" };
@@ -299,6 +346,8 @@ async function testRollbackRemovesNewFiles() {
   await testInstallSuccess();
   await testHashMismatch();
   await testCheckFailure();
+  await testCancel();
+  await testCancelBeforeStart();
   await testRollback();
   await testDeletedFiles();
   await testRollbackRemovesNewFiles();

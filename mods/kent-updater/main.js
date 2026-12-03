@@ -3,8 +3,14 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { theme, shared, setShared, closeOverlay, props, checking } from "herdr";
+import { theme, shared, setShared, closeOverlay, props, checking, nextCommand } from "herdr";
 import { checkForUpdate, fetchRemoteManifest, installUpdate, readLocalManifest } from "./updater.js";
+
+// A phase that stops reporting for this long is wedged, not slow: every HTTP
+// request is bounded at 15s and one staged mod check at 60s. The watchdog is
+// the escape hatch for a host call that never settles at all.
+const STALL_MS = { prepare: 30000, download: 30000, verify: 30000, stage: 75000, write: 30000 };
+const DEFAULT_STALL_MS = 45000;
 
 export default class KentUpdater extends View {
   init(_props, cx) {
@@ -20,13 +26,31 @@ export default class KentUpdater extends View {
     this.backupDir = "";
     this.error = "";
     this.errorSource = null; // "check" | "install": a failed install is not a network hiccup
+    this.cancelled = false;
+    this.stalled = false;
+    this.cancelling = false;
+    this.control = null; // the running install's cancellation flag
+    this.installSeq = 0; // lets a cancelled task be ignored when it eventually wakes
+    this.watchdog = null;
+    this.cancelTimer = null;
     this.handle = cx.focus_handle();
     this.handle.focus();
     if (checking()) return;
-    readLocalManifest().then((local) => {
+    // Automation hook: `herdr-app do kent-updater.install` can start the same
+    // install the button starts, so a wedged window is never the only path.
+    cx.spawn(async (cx) => {
+      for (;;) {
+        const command = await nextCommand();
+        if (command === "install") this.startInstall(cx);
+        else if (command === "cancel") this.cancelInstall(cx);
+      }
+    });
+    cx.spawn(async (cx) => {
+      const local = await readLocalManifest().catch(() => null);
+      if (!local) return;
       this.localVersion = local.manifest?.version ?? "0.0.0";
       this.notify(cx);
-    }).catch(() => {});
+    });
     this.checkNow(cx);
   }
 
@@ -44,16 +68,69 @@ export default class KentUpdater extends View {
     });
   }
 
+  // Each progress line re-arms the watchdog: a phase is allowed only as long
+  // as it keeps reporting. If a host call never settles, the person gets a
+  // clear failure and the buttons back instead of a forever "Preparing".
+  armWatchdog(cx, seq) {
+    const ms = STALL_MS[this.progress?.phase] ?? DEFAULT_STALL_MS;
+    this.watchdog?.cancel?.();
+    this.watchdog = cx.timer.after(ms, (tickCx) => {
+      this.watchdog = null;
+      if (seq !== this.installSeq || !this.busy) return;
+      const where = this.progress?.label ? this.progress.label.toLowerCase() : "starting";
+      this.stopInstall(tickCx, "stalled", `The update stopped responding while ${where}. Your installed version is unchanged; try again.`);
+    });
+  }
+
   log(cx, line, progress = null) {
     this.lastLog = String(line);
     if (progress) this.progress = { ...progress, label: this.lastLog };
     this.notify(cx);
   }
 
+  // Stop showing the install as running. The background task is told to stop
+  // at its next checkpoint; its late UI updates are ignored by installSeq.
+  stopInstall(cx, kind, message) {
+    const control = this.control;
+    if (control) control.cancelled = true;
+    this.installSeq += 1;
+    this.watchdog?.cancel?.();
+    this.watchdog = null;
+    this.cancelTimer?.cancel?.();
+    this.cancelTimer = null;
+    this.busy = false;
+    this.cancelling = false;
+    this.control = null;
+    this.progress = null;
+    this.updated = false;
+    this.cancelled = kind === "cancelled";
+    this.stalled = kind === "stalled";
+    this.error = message;
+    this.errorSource = "install";
+    this.lastLog = message;
+    this.notify(cx);
+  }
+
+  cancelInstall(cx) {
+    if (!this.busy || this.cancelling) return;
+    this.cancelling = true;
+    if (this.control) this.control.cancelled = true;
+    this.lastLog = "Cancelling the update...";
+    this.notify(cx);
+    // Give the task one checkpoint to stop. If it is wedged inside a host
+    // call, detach the window anyway so it cannot keep the person waiting.
+    this.cancelTimer = cx.timer.after(8000, (tickCx) => {
+      if (!this.busy || !this.cancelling) return;
+      this.stopInstall(tickCx, "cancelled", "Update cancelled. Your installed version is unchanged.");
+    });
+  }
+
   checkNow(cx) {
     if (this.busy || this.checkingNow) return;
     this.checkingNow = true;
     this.updated = false;
+    this.cancelled = false;
+    this.stalled = false;
     this.error = "";
     this.errorSource = null;
     this.progress = null;
@@ -79,19 +156,36 @@ export default class KentUpdater extends View {
     if (this.busy || this.checkingNow || this.info?.status !== "available") return;
     this.busy = true;
     this.updated = false;
+    this.cancelled = false;
+    this.stalled = false;
+    this.cancelling = false;
     this.updatedFrom = this.localVersion === "…" ? null : this.localVersion;
     this.backupDir = "";
     this.error = "";
     this.errorSource = null;
     this.lastLog = `Preparing Kent ${this.info.version}...`;
     this.progress = { phase: "prepare", current: 0, total: 1, label: this.lastLog };
+    const control = { cancelled: false };
+    this.control = control;
+    const seq = ++this.installSeq;
+    this.armWatchdog(cx, seq);
     this.notify(cx);
     cx.spawn(async (cx) => {
+      // Everything after the first await must use the AsyncContext the task
+      // owns: the click handler's cx is only good for the call that started
+      // the install, and a timer made from it may never fire.
+      const timeout = this.requestTimeout(cx);
+      const log = (line, progress = null) => {
+        if (seq !== this.installSeq) return;
+        this.log(cx, line, progress);
+        this.armWatchdog(cx, seq);
+      };
       try {
         const remote = this.remote && this.remote.manifest?.version === this.info.version
           ? this.remote
-          : await fetchRemoteManifest(this.requestTimeout(cx));
-        const result = await installUpdate(remote, (line, progress) => this.log(cx, line, progress), this.requestTimeout(cx));
+          : await fetchRemoteManifest(timeout);
+        const result = await installUpdate(remote, log, timeout, control);
+        if (seq !== this.installSeq) return; // cancelled while the last write finished
         this.info = {
           status: "current",
           version: result.version,
@@ -116,12 +210,25 @@ export default class KentUpdater extends View {
           });
         }
       } catch (error) {
-        this.error = String(error?.message ?? error);
-        this.errorSource = "install";
+        if (seq !== this.installSeq) return;
         this.progress = null;
         this.updated = false;
+        if (control.cancelled) {
+          this.cancelled = true;
+          this.error = "Update cancelled. Your installed version is unchanged.";
+        } else {
+          this.error = String(error?.message ?? error);
+        }
+        this.errorSource = "install";
       } finally {
+        if (seq !== this.installSeq) return;
+        this.watchdog?.cancel?.();
+        this.watchdog = null;
+        this.cancelTimer?.cancel?.();
+        this.cancelTimer = null;
         this.busy = false;
+        this.cancelling = false;
+        this.control = null;
         this.notify(cx);
       }
     });
@@ -145,6 +252,11 @@ export default class KentUpdater extends View {
 
   onKey(event, cx) {
     const key = String(event.key ?? "").toLowerCase();
+    if (key === "escape" && this.busy) {
+      this.cancelInstall(cx);
+      cx.stop_propagation();
+      return true;
+    }
     if (key === "escape" && !this.busy) {
       this.close();
       cx.stop_propagation();
@@ -160,6 +272,7 @@ export default class KentUpdater extends View {
 
   progressState() {
     if (this.updated) return { pct: 100, label: "Done", detail: this.lastLog };
+    if (this.cancelling) return { indeterminate: true, label: "Cancelling", detail: this.lastLog || "Cancelling the update..." };
     if (this.checkingNow) {
       return { indeterminate: true, label: "Checking", detail: this.lastLog || "Checking GitHub..." };
     }
@@ -231,38 +344,50 @@ export default class KentUpdater extends View {
     const progress = this.progressState();
     const headline = this.updated
       ? "Updated successfully"
-      : this.busy
-        ? "Updating Kent"
-        : this.checkingNow
-          ? "Checking for updates"
-          : error
-            ? errorSource === "install"
-              ? "Update failed"
-              : "Update check failed"
-            : available
-              ? "An update is available"
-              : current
-                ? "You're up to date"
-                : unsupported
-                  ? "Herdr update required"
-                  : "Update check failed";
+      : this.cancelling
+        ? "Cancelling the update"
+        : this.busy
+          ? "Updating Kent"
+          : this.stalled
+            ? "Update stalled"
+            : this.cancelled
+              ? "Update cancelled"
+              : this.checkingNow
+                ? "Checking for updates"
+                : error
+                  ? errorSource === "install"
+                    ? "Update failed"
+                    : "Update check failed"
+                  : available
+                    ? "An update is available"
+                    : current
+                      ? "You're up to date"
+                      : unsupported
+                        ? "Herdr update required"
+                        : "Update check failed";
     const subtitle = this.updated
       ? `Kent ${version} is installed. Herdr reloads the layout in place; this window closes itself.`
-      : this.busy
-        ? "Downloading and installing the latest layout. Keep Herdr open."
-        : this.checkingNow
-          ? "Looking for the latest release on GitHub."
-          : error
-            ? errorSource === "install"
-              ? "Your installed version is unchanged."
-              : "GitHub could not be reached. Check again in a moment."
-            : available
-              ? "A newer layout is ready to install."
-              : current
-                ? "The latest layout is installed and active."
-                : unsupported
-                  ? `This release needs Herdr ${info.minHerdr || "newer"} or newer (this is ${info.appVersion || "unknown"}).`
-                  : "GitHub could not be reached. Check again in a moment.";
+      : this.cancelling
+        ? "Stopping the update; your installed version stays unchanged."
+        : this.busy
+          ? "Downloading and installing the latest layout. Keep Herdr open, or cancel."
+          : this.stalled
+            ? "The update stopped responding. Your installed version is unchanged; you can try again."
+            : this.cancelled
+              ? "Your installed version is unchanged. Update now retries from the start."
+              : this.checkingNow
+                ? "Looking for the latest release on GitHub."
+                : error
+                  ? errorSource === "install"
+                    ? "Your installed version is unchanged."
+                    : "GitHub could not be reached. Check again in a moment."
+                  : available
+                    ? "A newer layout is ready to install."
+                    : current
+                      ? "The latest layout is installed and active."
+                      : unsupported
+                        ? `This release needs Herdr ${info.minHerdr || "newer"} or newer (this is ${info.appVersion || "unknown"}).`
+                        : "GitHub could not be reached. Check again in a moment.";
 
     // The header icon mirrors the state: a spinner while work is in flight, a
     // check on success, a bang on failure, the plain arrow otherwise.
@@ -335,7 +460,7 @@ export default class KentUpdater extends View {
       const card = v_flex().p(12).gap(4).rounded(8)
         .bg(destructive + "12").border_1().border_color(destructive + "33")
         .child(div().text_size(9.5).font_semibold().text_color(destructive)
-          .child(errorSource === "install" ? "INSTALL FAILED" : "UPDATE ERROR"))
+          .child(this.cancelled ? "UPDATE CANCELLED" : this.stalled ? "UPDATE STALLED" : errorSource === "install" ? "INSTALL FAILED" : "UPDATE ERROR"))
         .child(div().text_size(11.5).text_color(destructive).max_h(110).overflow_y_scrollbar().mode("hover")
           .tooltip(error).child(error));
       errorBlock = v_flex().pt(14).child(card);
@@ -378,6 +503,11 @@ export default class KentUpdater extends View {
       )))
       .when(trio, (el) => el.child(button(
         "kent-update-install", retry ? "Retry update" : "Update now", true, true, () => this.startInstall(cx),
+      )))
+      .when(this.busy, (el) => el.child(button(
+        "kent-update-cancel", this.cancelling ? "Cancelling..." : "Cancel", false, !this.cancelling,
+        () => this.cancelInstall(cx),
+        "Stop this update; the installed version stays unchanged",
       )))
       .when(this.busy, (el) => el.child(button(
         "kent-update-install", "Updating...", true, false, () => {},

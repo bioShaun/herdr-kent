@@ -20,15 +20,24 @@ const REQUEST_TIMEOUT_MS = 15000;
 
 // The mod shell's fetch rejects an AbortSignal option, so cancellation has to
 // come from the view's cx.timer. The underlying request may still finish; its
-// result is ignored once this race has failed.
-function withTimeout(promise, timeout) {
+// result is ignored once this race has failed. A plain timeout cannot stop a
+// host call that never settles, but the window's watchdog lets the person
+// leave that state.
+function withTimeout(promise, timeout, ms = REQUEST_TIMEOUT_MS, message = null) {
   if (typeof timeout !== "function") return promise;
   return Promise.race([
     promise,
-    timeout(REQUEST_TIMEOUT_MS).then(() => {
-      throw new Error(`GitHub did not answer within ${REQUEST_TIMEOUT_MS / 1000}s. Check the network and try again.`);
+    timeout(ms).then(() => {
+      throw new Error(message ?? `GitHub did not answer within ${ms / 1000}s. Check the network and try again.`);
     }),
   ]);
+}
+
+// The view owns the flag so a click can stop the work between two files. The
+// install checks it before each write, so a cancellation cannot leave a
+// half-installed release behind.
+function ensureActive(control) {
+  if (control?.cancelled) throw new Error("Update cancelled.");
 }
 
 async function getText(url, timeout = null) {
@@ -137,42 +146,55 @@ function psQuote(value) {
   return String(value).replace(/'/g, "''");
 }
 
-async function runHerdrCheck(modDir, stageRoot, session) {
-  const timeout = 60000;
+async function runHerdrCheck(modDir, stageRoot, session, timeout) {
+  const limit = 60000;
   if (window()?.platform === "windows") {
     const command = `$env:HERDR_APP_HOME='${psQuote(stageRoot)}'; $env:HC_SESSION='${session}'; & herdr-app check '${psQuote(modDir)}'`;
-    return exec("powershell", ["-NoProfile", "-NonInteractive", "-Command", command], { timeout });
+    return withTimeout(exec("powershell", ["-NoProfile", "-NonInteractive", "-Command", command], { timeout: limit }), timeout, limit + 5000, "herdr-app check did not finish in 60s.");
   }
-  return exec(
-    "sh",
-    ["-c", 'HERDR_APP_HOME="$1" HC_SESSION="$2" herdr-app check "$3"', "sh", stageRoot, session, modDir],
-    { timeout },
+  return withTimeout(
+    exec(
+      "sh",
+      ["-c", 'HERDR_APP_HOME="$1" HC_SESSION="$2" herdr-app check "$3"', "sh", stageRoot, session, modDir],
+      { timeout: limit },
+    ),
+    timeout,
+    limit + 5000,
+    "herdr-app check did not finish in 60s.",
   );
 }
 
-async function stopStagedCore(stageRoot, session) {
-  const timeout = 15000;
+async function stopStagedCore(stageRoot, session, timeout) {
+  const limit = 15000;
   try {
     if (window()?.platform === "windows") {
       const command = `$env:HERDR_APP_HOME='${psQuote(stageRoot)}'; $env:HC_SESSION='${session}'; & hc server stop`;
-      await exec("powershell", ["-NoProfile", "-NonInteractive", "-Command", command], { timeout });
+      await withTimeout(
+        exec("powershell", ["-NoProfile", "-NonInteractive", "-Command", command], { timeout: limit }),
+        timeout, limit + 2000, "hc server stop did not finish in 15s.",
+      );
     } else {
-      await exec("sh", ["-c", 'HERDR_APP_HOME="$1" HC_SESSION="$2" hc server stop', "sh", stageRoot, session], { timeout });
+      await withTimeout(
+        exec("sh", ["-c", 'HERDR_APP_HOME="$1" HC_SESSION="$2" hc server stop', "sh", stageRoot, session], { timeout: limit }),
+        timeout, limit + 2000, "hc server stop did not finish in 15s.",
+      );
     }
   } catch {
     // The check already passed or failed; a leftover one-shot core is not fatal.
   }
 }
 
-async function checkStagedMods(stageRoot, log) {
+async function checkStagedMods(stageRoot, log, timeout, control) {
   const session = `kent-update-${Date.now()}-${Math.floor(Math.random() * 1000000)}`;
   const mods = ["kent", "kent-agents"];
   try {
     for (const [index, mod] of mods.entries()) {
+      ensureActive(control);
       log(`Checking staged mods/${mod}...`, { phase: "stage", current: index, total: mods.length });
-      const result = await runHerdrCheck(`${stageRoot}/mods/${mod}`, stageRoot, session).catch((error) => {
+      const result = await runHerdrCheck(`${stageRoot}/mods/${mod}`, stageRoot, session, timeout).catch((error) => {
         throw new Error(`could not run herdr-app check: ${error?.message ?? error}`);
       });
+      ensureActive(control);
       if (result.code !== 0) {
         const output = `${result.stdout ?? ""}${result.stderr ?? ""}`.trim();
         throw new Error(`staged mods/${mod} failed herdr-app check${output ? `:\n${output}` : ""}`);
@@ -180,32 +202,27 @@ async function checkStagedMods(stageRoot, log) {
       log(`Staged mods/${mod} passed.`, { phase: "stage", current: index + 1, total: mods.length });
     }
   } finally {
-    await stopStagedCore(stageRoot, session);
+    await stopStagedCore(stageRoot, session, timeout);
   }
 }
 
-async function pathExists(path) {
-  try {
-    await fs.access(path);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
+// The mod shell's fs/promises shim has no access() (and Node has no exists()),
+// so ask the directory itself: a plain file or a missing path lands in the
+// unlink branch, where a missing path is a successful no-op.
 async function removePath(path) {
-  if (!(await pathExists(path))) return;
+  let entries;
   try {
-    const entries = await fs.readdir(path, { withFileTypes: true });
-    for (const entry of entries) {
-      const child = `${path}/${entry.name}`;
-      if (entry.isDirectory()) await removePath(child);
-      else await fs.unlink(child);
-    }
-    await fs.rmdir(path);
+    entries = await fs.readdir(path, { withFileTypes: true });
   } catch {
     await fs.unlink(path).catch(() => {});
+    return;
   }
+  for (const entry of entries) {
+    const child = `${path}/${entry.name}`;
+    if (entry.isDirectory()) await removePath(child);
+    else await fs.unlink(child).catch(() => {});
+  }
+  await fs.rmdir(path).catch(() => {});
 }
 
 async function writeBackup(backupDir, path, content) {
@@ -234,11 +251,14 @@ async function writeManaged(path, content, old) {
   await writeTextFile(homePath(path), content, old ?? null);
 }
 
-export async function installUpdate(remote, log = () => {}, timeout = null) {
+export async function installUpdate(remote, log = () => {}, timeout = null, control = null) {
+  ensureActive(control);
   const manifest = remote?.manifest;
   const problems = validateManifest(manifest);
   if (problems.length) throw new Error(`manifest.json is invalid:\n  ${problems.join("\n  ")}`);
-  const local = await readLocalManifest();
+  // A local read that never settles is the one stall the progress line cannot
+  // explain, so bound it like a request: the file is tiny and local.
+  const local = await withTimeout(readLocalManifest(), timeout, REQUEST_TIMEOUT_MS, "Reading kent-version.json did not finish in 15s.");
   log("Preparing the update...", { phase: "prepare", current: 0, total: 1 });
   const oldFiles = new Map();
 
@@ -248,8 +268,15 @@ export async function installUpdate(remote, log = () => {}, timeout = null) {
     ...(Array.isArray(local.manifest.files) ? local.manifest.files.map((entry) => entry.path) : []),
   ]);
   for (const path of union) {
-    if (managedPath(path)) oldFiles.set(path, await readTextFile(homePath(path)).catch(() => null));
+    ensureActive(control);
+    if (!managedPath(path)) continue;
+    const old = await withTimeout(
+      readTextFile(homePath(path)).catch(() => null),
+      timeout, REQUEST_TIMEOUT_MS, `Reading ${path} did not finish in 15s.`,
+    );
+    oldFiles.set(path, old);
   }
+  ensureActive(control);
 
   const totalFiles = manifest.files.length;
   // Progress is weighted by bytes, not files: main.js is a hundred times the
@@ -263,8 +290,10 @@ export async function installUpdate(remote, log = () => {}, timeout = null) {
   // A small worker pool: one file at a time makes the download most of the
   // install, while eleven parallel requests would be rude to raw.githubusercontent.
   const downloadOne = async (entry) => {
+    ensureActive(control);
     const url = `https://raw.githubusercontent.com/${REPO}/${remote.ref}/${entry.path}?t=${Date.now()}`;
     const content = canonicalText(await getText(url, timeout));
+    ensureActive(control);
     if (sha256Hex(content) !== entry.sha256) throw new Error(`${entry.path}: SHA-256 does not match the manifest`);
     if (utf8Length(content) !== entry.size) throw new Error(`${entry.path}: size does not match the manifest`);
     nextFiles.set(entry.path, content);
@@ -275,11 +304,13 @@ export async function installUpdate(remote, log = () => {}, timeout = null) {
   const queue = [...manifest.files];
   await Promise.all(Array.from({ length: Math.min(4, queue.length) }, async () => {
     while (queue.length) {
+      ensureActive(control);
       const entry = queue.shift();
       if (!entry) break;
       await downloadOne(entry);
     }
   }));
+  ensureActive(control);
   log(`Verified ${nextFiles.size} files.`, { phase: "verify", current: totalFiles, total: totalFiles });
 
   try {
@@ -298,18 +329,23 @@ export async function installUpdate(remote, log = () => {}, timeout = null) {
       await fs.writeFile(target, content);
     }
     log("Checking the staged mods...", { phase: "stage", current: 0, total: 2 });
-    await checkStagedMods(stageRoot, log);
+    ensureActive(control);
+    await checkStagedMods(stageRoot, log, timeout, control);
+    ensureActive(control);
     log("Staged mods check passed.", { phase: "stage", current: 2, total: 2 });
   } finally {
     await removePath(stageRoot).catch(() => {});
   }
 
+  ensureActive(control);
   const backupDir = homePath(`kent-backup-${stamp()}`);
   log("Backing up the installed files...", { phase: "write", current: 0, total: 2 });
   for (const [path, old] of oldFiles) {
+    ensureActive(control);
     if (old !== null && old !== undefined) await writeBackup(backupDir, path, old);
   }
   if (local.raw !== null && local.raw !== undefined) await writeBackup(backupDir, LOCAL_MANIFEST, local.raw);
+  ensureActive(control);
   log(`Backed up the installed files to ${backupDir}.`, { phase: "write", current: 1, total: 2 });
 
   const written = [];
@@ -317,20 +353,24 @@ export async function installUpdate(remote, log = () => {}, timeout = null) {
   log("Writing the new files...", { phase: "write", current: 1, total: 2 });
   try {
     for (const [path, content] of nextFiles) {
+      ensureActive(control);
       if (!path.startsWith("mods/")) continue;
       await writeManaged(path, content, oldFiles.get(path));
       written.push(path);
     }
     for (const path of manifest.deleted ?? []) {
+      ensureActive(control);
       if (!managedPath(path)) continue;
       await removePath(homePath(path));
       removed.push(path);
     }
     for (const [path, content] of nextFiles) {
+      ensureActive(control);
       if (!path.startsWith("layouts/")) continue;
       await writeManaged(path, content, oldFiles.get(path));
       written.push(path);
     }
+    ensureActive(control);
     // The version marker goes last: a half-finished update must keep asking to
     // be retried, not claim it is already current.
     const installed = {
