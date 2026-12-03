@@ -2,6 +2,41 @@
   "id": "root",
   "type": "row",
   "titlebar": "none",
+  "options": {
+    "agents_panel": {
+      "kind": "switch",
+      "label": "Show agents panel",
+      "default": true,
+      "set": {
+        "on": {},
+        "off": {
+          "agents": {
+            "hidden": true
+          }
+        }
+      }
+    },
+    "density": {
+      "kind": "choice",
+      "label": "Density",
+      "default": "cozy",
+      "choices": [
+        {
+          "value": "cozy",
+          "label": "Cozy"
+        },
+        {
+          "value": "compact",
+          "label": "Compact"
+        }
+      ]
+    },
+    "parked": {
+      "kind": "switch",
+      "label": "Show Parked",
+      "default": true
+    }
+  },
   "preview": "layouts/kent.svg",
   "traffic_lights": [
     12,
