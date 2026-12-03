@@ -246,8 +246,10 @@ export default class Agents extends View {
         .when(s.id === on, (el) => el.child(svg("mods/workspace-chrome/check.svg").size(14).flex_none().text_color(t.foreground)))));
   }
 
-  peek(addr) {
-    run("terminal.peek", { terminal: addr });
+  peek(addr, focus = addr) {
+    const live = terminals().some((terminal) => terminal.address === addr && terminal.state === "live");
+    if (live) run("terminal.peek", { terminal: addr });
+    else run("pane.focus", { terminal: focus });
   }
 
   // Live sub-agents of `addr`, depth first, each with the tree lines in front of it.
@@ -408,6 +410,30 @@ export default class Agents extends View {
       if (detail.get(a.address) == null && seen[`${a.space_name}\u0000`] > 1) detail.set(a.address, label(a));
     }
 
+    const rowInfo = new Map(list.map((a) => {
+      const machine = machineOf(a);
+      const more = detail.get(a.address);
+      const full = byPriority || byMachine || a.pinned;
+      const name = full ? a.space_name || label(a) : more ?? (/^\d+$/.test(label(a)) ? a.program?.name || label(a) : label(a));
+      const tail = a.address.includes("/") ? a.address.slice(a.address.indexOf("/") + 1) : a.address;
+      return [a.address, {
+        machine,
+        more,
+        full,
+        name,
+        key: JSON.stringify([machine ?? "", name]),
+        candidates: [more, label(a), a.pane_name, a.tab_name, tail],
+      }];
+    }));
+    const peersByName = new Map();
+    for (const a of list) {
+      const info = rowInfo.get(a.address);
+      const rows = peersByName.get(info.key);
+      if (rows) rows.push(a);
+      else peersByName.set(info.key, [a]);
+    }
+    const candidateSets = new Map(list.map((a) => [a.address, new Set(rowInfo.get(a.address).candidates)]));
+
     const row = (a, i, subs = []) => {
       const pic = icon(a.program, t, 16);
       const more = detail.get(a.address);
@@ -450,25 +476,32 @@ export default class Agents extends View {
           cx.notify();
         })
         .child(svg(`mods/workspace-chrome/${isPinned ? "pin-off" : "pin"}.svg`).size(13));
+      const eye = div()
+        .id(`peek-${a.address}`)
+        .flex_none()
+        .p(2)
+        .rounded(4)
+        .text_color(t.dim)
+        .cursor_pointer()
+        .hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .tooltip("Peek without switching spaces")
+        .on_click((_e, cx) => {
+          cx.stop_propagation();
+          this.peek(a.address);
+        })
+        .child(svg("mods/kent-agents/eye.svg").size(13));
+      const attention = a.status === "blocked" || a.status === "done";
       // Under a space header the space goes without saying; an automatic tab number says nothing.
       // Without a space header above (priority, machine, pinned) the row names its space.
-      const full = byPriority || byMachine || isPinned;
-      const name = full ? a.space_name || label(a) : more ?? (/^\d+$/.test(label(a)) ? a.program?.name || label(a) : label(a));
+      const info = rowInfo.get(a.address);
+      const full = info.full;
+      const name = info.name;
       let shownMore = more;
-      const peers = list.filter((p) => {
-          const pMachine = machineOf(p);
-          const pMore = detail.get(p.address);
-          const pFull = byPriority || byMachine || p.pinned;
-          const pName = pFull ? p.space_name || label(p) : pMore ?? (/^\d+$/.test(label(p)) ? p.program?.name || label(p) : label(p));
-          return (pMachine ?? "") === (machine ?? "") && pName === name;
-        });
+      const peers = peersByName.get(info.key) ?? [a];
       const nameClash = peers.length > 1;
       if (nameClash) {
-        const cands = [more, label(a), a.pane_name, a.tab_name, a.address.includes("/") ? a.address.slice(a.address.indexOf("/") + 1) : a.address].filter(Boolean);
-        shownMore = cands.find((c) => peers.filter((p) => p.address !== a.address).every((p) => {
-          const other = [detail.get(p.address), label(p), p.pane_name, p.tab_name, p.address.includes("/") ? p.address.slice(p.address.indexOf("/") + 1) : p.address];
-          return !other.includes(c);
-        })) || cands[cands.length - 1] || more;
+        const cands = info.candidates.filter(Boolean);
+        shownMore = cands.find((c) => peers.every((p) => p.address === a.address || !candidateSets.get(p.address).has(c))) || cands[cands.length - 1] || more;
       }
       const tip = [machine, name, shownMore].filter(Boolean).join(" · ");
       const detailText = (full || nameClash) && shownMore ? `\u00b7 ${shownMore}` : "";
@@ -512,11 +545,14 @@ export default class Agents extends View {
             .when(showDetail, box => box.child(detailText)))))
         .when(Boolean(machine), el => el.child(div().text_size(10).text_color(t.dim).child(machine)))
         .when(subs.length > 0, el => el.child(fold(a, subs)))
-        // The time box is always 28px wide: its reported size tells the unit sizes come in.
-        .child(h_flex().id(`ag-when-${a.address}`).w(28).flex_none().items_center().justify_end()
-          .on_size_change((size) => { if (size.width > 0) this.pxScale = size.width / 28; })
+        // The action slot is fixed-width so hover controls never move the row; the inner
+        // time box is still 28px wide, the yardstick detailRoom uses for reported sizes.
+        .child(h_flex().id(`ag-when-${a.address}`).w(46).flex_none().items_center().justify_end()
+          .when(this.hovered === a.address || attention, el => el.child(eye))
           .when(this.hovered === a.address, el => el.child(pin))
-          .when(this.hovered !== a.address && Boolean(when), el => el.child(div().text_size(11).text_color(t.dim).child(duration(now - when)))))
+          .when(this.hovered !== a.address && Boolean(when), el => el.child(div().w(28).flex_none().text_right().text_size(11).text_color(t.dim)
+            .on_size_change((size) => { if (size.width > 0) this.pxScale = size.width / 28; })
+            .child(duration(now - when)))))
         .child(this.status(t, a, byPriority && !isPinned));
     };
 

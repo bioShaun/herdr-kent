@@ -35,6 +35,7 @@ MANAGED = [
     "mods/kent/update-check.js",
     "mods/kent-agents/main.js",
     "mods/kent-agents/mod.json",
+    "mods/kent-agents/eye.svg",
     "mods/kent-agents/icon-chip.js",
     "mods/kent-agents/icon-metrics.js",
 ]

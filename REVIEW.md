@@ -5,6 +5,29 @@
 
 **状态：两轮审查发现的问题已全部处理。** 第一轮修复 default 组折叠 bug；第二轮处理全部待审阅项（下文逐条记录改法）。所有校验通过：`check.py`（含三个 mod 的 `herdr-app check`）、`build-manifest.py --check`、`test-group-sync.js`（含 `--core` 真实 core 集成）、`test-update.js`。
 
+## 第三轮更正：更新器回滚路径
+
+- **缺陷**：第二轮「更新器主体…逻辑健全」的判断不成立。`mods/kent-updater/updater.js` 的 `removePath()` 调用了 `fs.exists(path)`，但 `fs/promises` 没有 `exists` 导出，清理 staging、安装 `manifest.deleted`、回滚删除新文件这三条路径都会抛错。
+- **修复**：PR #20 / `f7a575b` 用 `fs.access` 实现 `pathExists()`，`removePath()` 先检查目标是否存在。
+- **回归测试**：`scripts/test-update.js` 的 `testDeletedFiles` 覆盖删除文件与 staging 清理；`testRollbackRemovesNewFiles` 覆盖回滚时删除本次新建文件。两条在修复前都会触发 `fs.exists is not a function`。
+- 上文第二轮结论保留原文，但以本条更正为准。
+
+## 第四轮更正：更新卡在 Preparing，无退出手段
+
+- **现象**：点 **Update now** 后窗口长期停在 `Preparing Kent 1.3.1...`，进度条不动，按钮只剩禁用的 **Updating...**；没有超时、没有取消，只能从命令行关掉 overlay。
+- **根因 1（无兜底）**：安装只在每个 HTTP 请求上做 15s `Promise.race`；`readLocalManifest`、`readTextFile`、`exec` 等 host 调用没有任何整体期限。任一 promise 不 settle，任务就永久 pending，UI 的 `busy` 永远不解除。
+- **根因 2（清理回归）**：PR #20 把 `fs.exists` 换成 `fs.access`，但 mod shell 的 `fs/promises` shim 只有 `exists`，没有 `access`；Node 测试环境相反。结果 staging 目录在真实客户端里删不掉（`removePath` 抛错被 finally 吞掉）。
+- **根因 3（超时无效）**：`startInstall` 把按钮/`init` 的普通 `Context` 捕获进异步任务，`requestTimeout(cx)` 用它创建 timer。GPUI 的普通 Context 只对当次 host call 有效；任务恢复后这个 timer 可能不再触发，于是 15s 超时形同虚设，fetch 一挂就永远停在 Preparing。现在 `cx.spawn` 内的一切（包括 `requestTimeout`、`log`、`notify`）都用任务自己的 `AsyncContext`；`cx.timer` 的回调也使用回调参数里的 `tickCx`。
+- **修复**：
+  - `installUpdate` 接收 `control = { cancelled }`，在读取、下载、staging、备份、每次写入前检查；取消时复用已有的回滚路径，版本标记不会提前写。
+  - 窗口加 **Cancel** 按钮和 `Esc`，取消后先给任务 8s 停到检查点；停不下来就 detach，UI 立即恢复，任务后续的界面更新用 `installSeq` 丢弃。
+  - 每个进度行重置 watchdog：普通阶段 30s、staged 检查 75s；超时显示 **Update stalled**，不再永久转圈。
+  - `readLocalManifest`、旧文件读取、`herdr-app check`、`hc server stop` 都在 JS 侧补了期限。
+  - `removePath` 不再探测存在性：先 `readdir`，失败就按文件 `unlink`；目录项逐个删，`rmdir` 失败忽略。Node 与 mod shell 都能用。
+  - `test-update.js` 的 harness 改用 mod shell 的 fs 子集（有 `exists`、无 `access`），并新增 `testCancel` / `testCancelBeforeStart` 覆盖下载中取消与启动前取消。
+- **真机验证**：在 0.1.18 上从 1.3.0 → 1.3.1 安装成功；取消后版本保持 1.3.0、无新备份；重新更新成功且 staging 目录为空。
+- **仍存在**：`mods/kent-updater` 是引导器，不在 manifest 内，这个修复不会随 1.3.1 的自动更新到达已安装客户端；需要重跑 `scripts/install.sh` 或手动复制三个文件。
+
 ## 一、新建 space 路径
 
 ### 1. default 组折叠状态丢失（产品 bug，第一轮已修复）

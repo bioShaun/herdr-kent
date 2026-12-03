@@ -6,13 +6,18 @@
   "files": [
     {
       "path": "layouts/kent.json",
-      "sha256": "b71929574620d4098af5168ad9b1c37c7dcf8810e40874aa17e341c33a22812f",
-      "size": 4271
+      "sha256": "0c8fb14651704c7710add9af4c2f5c06b6578045c2314cc5595939a76825503f",
+      "size": 4909
     },
     {
       "path": "layouts/kent.svg",
       "sha256": "9c3ca472c2d5f8947ca83d6e2b8ddec2c5e41a3b7e9e98b0df9b4104b8faddbc",
       "size": 3287
+    },
+    {
+      "path": "mods/kent-agents/eye.svg",
+      "sha256": "69949e424eaaaa43b8469e7f747d04158863ba5b726ec86f5df9db4f22225226",
+      "size": 341
     },
     {
       "path": "mods/kent-agents/icon-chip.js",
@@ -26,8 +31,8 @@
     },
     {
       "path": "mods/kent-agents/main.js",
-      "sha256": "a1f453d2b3f146e19e08b9252be3f2aeb3185c66f0dfeedb1ed8a977e00eb15f",
-      "size": 28694
+      "sha256": "2a18207b2c4f1fdb239c5fe82ad4dfd35bc6ec16c7d9c23d2d3a728f95a12fe7",
+      "size": 29837
     },
     {
       "path": "mods/kent-agents/mod.json",
@@ -46,13 +51,13 @@
     },
     {
       "path": "mods/kent/main.js",
-      "sha256": "38f0e79bcfc4090015b61df51669d924c765d54933a6d40e3e1d5649419fd4f1",
-      "size": 154929
+      "sha256": "90011a67f055597338e1250efad40ab7cc4e45d000ca29e4cb8438c895522d1e",
+      "size": 178830
     },
     {
       "path": "mods/kent/mod.json",
-      "sha256": "d27cea3f0626c3188c8725ca72a3cfae4c4a115f298fa0003d99280eed464253",
-      "size": 493
+      "sha256": "78b17944ceb75f2719d51d9b828da24e32587f23f1c22715ef29975be73f7fc6",
+      "size": 1315
     },
     {
       "path": "mods/kent/update-check.js",
