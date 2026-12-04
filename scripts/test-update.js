@@ -53,7 +53,7 @@ function realExec(command, args, options = {}) {
   });
 }
 
-async function harness({ manifestFiles, oldFiles, failCheck = false, failWritePath = null, realCheck = false }) {
+async function harness({ manifestFiles, oldFiles, failCheck = false, failWritePath = null, realCheck = false, blockRaw = false }) {
   const home = await fs.mkdtemp(path.join(os.tmpdir(), "kent-update-test-"));
   const core = await load();
   const manifest = makeManifest(core, manifestFiles);
@@ -79,8 +79,22 @@ async function harness({ manifestFiles, oldFiles, failCheck = false, failWritePa
     return null;
   };
   const fakeFetch = async (url) => {
+    if (url.includes("api.github.com/repos/") && url.includes("/contents/")) {
+      const marker = "/contents/";
+      const relative = url.slice(url.indexOf(marker) + marker.length).split("?")[0];
+      if (relative === "manifest.json") {
+        return { ok: true, status: 200, text: async () => manifestText, json: async () => manifest };
+      }
+      if (Object.prototype.hasOwnProperty.call(manifestFiles, relative)) {
+        return { ok: true, status: 200, text: async () => manifestFiles[relative], json: async () => null };
+      }
+      return { ok: false, status: 404, text: async () => "", json: async () => null };
+    }
     if (url.includes("api.github.com/repos/")) {
-      return { ok: true, status: 200, json: async () => ({ sha: REF }) };
+      return { ok: true, status: 200, json: async () => ({ sha: REF }), text: async () => "" };
+    }
+    if (blockRaw) {
+      return { ok: false, status: 403, text: async () => "", json: async () => null };
     }
     if (url.includes("/manifest.json")) {
       return { ok: true, status: 200, text: async () => manifestText };
@@ -341,9 +355,39 @@ async function testRollbackRemovesNewFiles() {
   }
 }
 
+async function testApiFallback() {
+  const oldFiles = {
+    "layouts/kent.json": "{\"old\":true}\n",
+    "mods/kent/main.js": "// old kent\n",
+    "mods/kent/mod.json": "{}\n",
+    "mods/kent-agents/main.js": "// old agents\n",
+  };
+  const newFiles = {
+    "layouts/kent.json": "{\"new\":true}\n",
+    "mods/kent/main.js": "// new kent\n",
+    "mods/kent/mod.json": "{}\n",
+    "mods/kent-agents/main.js": "// new agents\n",
+  };
+  const h = await harness({ manifestFiles: newFiles, oldFiles, blockRaw: true });
+  try {
+    const remote = await h.context.fetchRemoteManifest();
+    assert.strictEqual(remote.viaApi, true, "a blocked raw host falls back to the contents API");
+    assert.strictEqual(remote.manifest.version, "1.0.0");
+    const result = await h.context.installUpdate(remote, () => {});
+    assert.strictEqual(result.version, "1.0.0");
+    for (const [relative, content] of Object.entries(newFiles)) {
+      assert.strictEqual(await fs.readFile(path.join(h.home, relative), "utf8"), content, `${relative} installed via the API fallback`);
+    }
+    assert.strictEqual(JSON.parse(await fs.readFile(path.join(h.home, "kent-version.json"), "utf8")).version, "1.0.0");
+  } finally {
+    await h.cleanup();
+  }
+}
+
 (async () => {
   await testCore();
   await testInstallSuccess();
+  await testApiFallback();
   await testHashMismatch();
   await testCheckFailure();
   await testCancel();

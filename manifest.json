@@ -1,8 +1,8 @@
 {
-  "version": "1.4.0",
+  "version": "1.4.1",
   "channel": "stable",
   "minHerdr": "0.1.18",
-  "notes": "Layout options, Dock badge, blocked-agent peek, group import/export, project templates, fuzzy switcher",
+  "notes": "Update check works on networks that block raw.githubusercontent.com",
   "files": [
     {
       "path": "layouts/kent.json",
@@ -61,8 +61,8 @@
     },
     {
       "path": "mods/kent/update-check.js",
-      "sha256": "7baba6470454bf1b2629822e6c522747e12057fffbdee6f7f098740f7619469c",
-      "size": 5587
+      "sha256": "fe94c3cd1ed4e58839eb5893b1aae759c715ed4050ef6b8fc29f2fb0b8779b77",
+      "size": 6270
     }
   ],
   "deleted": []
