@@ -119,9 +119,12 @@ export default class KentUpdater extends View {
     this.notify(cx);
     // Give the task one checkpoint to stop. If it is wedged inside a host
     // call, detach the window anyway so it cannot keep the person waiting.
-    this.cancelTimer = cx.timer.after(8000, (tickCx) => {
-      if (!this.busy || !this.cancelling) return;
-      this.stopInstall(tickCx, "cancelled", "Update cancelled. Your installed version is unchanged.");
+    // The timer is armed from a task's AsyncContext so it outlives this click.
+    cx.spawn(async (taskCx) => {
+      this.cancelTimer = taskCx.timer.after(8000, (tickCx) => {
+        if (!this.busy || !this.cancelling) return;
+        this.stopInstall(tickCx, "cancelled", "Update cancelled. Your installed version is unchanged.");
+      });
     });
   }
 
@@ -168,12 +171,12 @@ export default class KentUpdater extends View {
     const control = { cancelled: false };
     this.control = control;
     const seq = ++this.installSeq;
-    this.armWatchdog(cx, seq);
     this.notify(cx);
     cx.spawn(async (cx) => {
-      // Everything after the first await must use the AsyncContext the task
-      // owns: the click handler's cx is only good for the call that started
-      // the install, and a timer made from it may never fire.
+      // The click handler's cx is only good for the call that started the
+      // install; a timer made from it may never fire. Arm the watchdog and make
+      // every timeout from the AsyncContext the task owns, which outlives the click.
+      this.armWatchdog(cx, seq);
       const timeout = this.requestTimeout(cx);
       const log = (line, progress = null) => {
         if (seq !== this.installSeq) return;
@@ -335,7 +338,7 @@ export default class KentUpdater extends View {
         .bg(primary ? t.solid : t.raised)
         .text_color(primary ? t.solid_foreground : t.foreground)
         .text_size(11.5).font_medium()
-        .when(enabled, (el) => el.cursor_pointer().hover((s) => s.opacity(0.88)).on_click(action))
+        .when(enabled, (el) => el.cursor_pointer().hover((s) => s.opacity(0.88)).on_click((_e, cx) => action(cx)))
         .when(!enabled, (el) => el.opacity(0.45))
         .child(text);
       return tip ? el.tooltip(tip) : el;
@@ -482,7 +485,7 @@ export default class KentUpdater extends View {
       ? null
       : div().id("kent-update-check").text_size(10).cursor_pointer()
         .text_color(this.checkingNow ? t.dim : t.accent)
-        .when(!this.checkingNow, (el) => el.hover((s) => s.opacity(0.75)).on_click(() => this.checkNow(cx)))
+        .when(!this.checkingNow, (el) => el.hover((s) => s.opacity(0.75)).on_click((_e, cx) => this.checkNow(cx)))
         .tooltip("Check GitHub again now")
         .child(this.checkingNow ? "Checking..." : "Check again");
 
@@ -502,11 +505,11 @@ export default class KentUpdater extends View {
         () => this.close(),
       )))
       .when(trio, (el) => el.child(button(
-        "kent-update-install", retry ? "Retry update" : "Update now", true, true, () => this.startInstall(cx),
+        "kent-update-install", retry ? "Retry update" : "Update now", true, true, (cx) => this.startInstall(cx),
       )))
       .when(this.busy, (el) => el.child(button(
         "kent-update-cancel", this.cancelling ? "Cancelling..." : "Cancel", false, !this.cancelling,
-        () => this.cancelInstall(cx),
+        (cx) => this.cancelInstall(cx),
         "Stop this update; the installed version stays unchanged",
       )))
       .when(this.busy, (el) => el.child(button(

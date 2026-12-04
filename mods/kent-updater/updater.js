@@ -48,9 +48,35 @@ async function getText(url, timeout = null) {
   return res.text();
 }
 
-async function readManifestAt(ref, cacheBust, timeout = null) {
-  const url = `https://raw.githubusercontent.com/${REPO}/${ref}/${MANIFEST}${cacheBust ? `?t=${Date.now()}` : ""}`;
-  const raw = await getText(url, timeout);
+const rawUrl = (path, ref, cacheBust) =>
+  `https://raw.githubusercontent.com/${REPO}/${ref}/${path}${cacheBust ? `?t=${Date.now()}` : ""}`;
+const contentsUrl = (path, ref) =>
+  `https://api.github.com/repos/${REPO}/contents/${path}?ref=${ref}`;
+
+const getRawText = (path, ref, timeout, cacheBust = true) => getText(rawUrl(path, ref, cacheBust), timeout);
+
+// raw.githubusercontent.com is unreachable on some networks. The contents API
+// on api.github.com serves the same bytes with the raw media type, so it is the
+// fallback (and, once it answers, the preferred transport for the whole install).
+async function getApiText(path, ref, timeout = null) {
+  const url = contentsUrl(path, ref);
+  const res = await withTimeout(fetch(url, {
+    headers: { "User-Agent": USER_AGENT, "Accept": "application/vnd.github.raw+json" },
+  }), timeout);
+  if (!res.ok) throw new Error(`HTTP ${res.status} while fetching ${url}`);
+  return res.text();
+}
+
+async function getFileText(path, ref, viaApi, timeout) {
+  if (viaApi) {
+    try { return await getApiText(path, ref, timeout); }
+    catch { return await getRawText(path, ref, timeout); }
+  }
+  try { return await getRawText(path, ref, timeout); }
+  catch { return await getApiText(path, ref, timeout); }
+}
+
+function parseManifest(raw, ref) {
   let manifest;
   try {
     manifest = JSON.parse(raw);
@@ -62,9 +88,18 @@ async function readManifestAt(ref, cacheBust, timeout = null) {
   return { manifest, raw, ref, sha256: sha256Hex(raw) };
 }
 
-// Read version.json at the commit named by the branch first: a raw main URL can
-// be a CDN-cached copy from before the release. Fall back to main with a
-// cache-buster only when the API is rate-limited or unreachable.
+async function readManifestAt(ref, cacheBust, timeout = null) {
+  return parseManifest(await getRawText(MANIFEST, ref, timeout, cacheBust), ref);
+}
+
+async function readManifestViaApi(ref, timeout = null) {
+  return parseManifest(await getApiText(MANIFEST, ref, timeout), ref);
+}
+
+// Read the manifest at the commit named by the branch first: a raw main URL can
+// be a CDN-cached copy from before the release. Prefer api.github.com (reachable
+// where raw.githubusercontent.com is blocked); fall back to raw when the API is
+// rate-limited or unreachable. `viaApi` tells the install which transport to use.
 export async function fetchRemoteManifest(timeout = null) {
   let ref = REF;
   try {
@@ -79,13 +114,11 @@ export async function fetchRemoteManifest(timeout = null) {
     ref = REF;
   }
   if (ref !== REF) {
-    try {
-      return await readManifestAt(ref, false, timeout);
-    } catch {
-      // A vanished commit or a raw hiccup: the branch copy is still a valid release.
-    }
+    try { return { ...(await readManifestViaApi(ref, timeout)), viaApi: true }; } catch {}
+    try { return { ...(await readManifestAt(ref, false, timeout)), viaApi: false }; } catch {}
   }
-  return readManifestAt(REF, true, timeout);
+  try { return { ...(await readManifestViaApi(REF, timeout)), viaApi: true }; } catch {}
+  return { ...(await readManifestAt(REF, true, timeout)), viaApi: false };
 }
 
 export async function readLocalManifest() {
@@ -291,8 +324,7 @@ export async function installUpdate(remote, log = () => {}, timeout = null, cont
   // install, while eleven parallel requests would be rude to raw.githubusercontent.
   const downloadOne = async (entry) => {
     ensureActive(control);
-    const url = `https://raw.githubusercontent.com/${REPO}/${remote.ref}/${entry.path}?t=${Date.now()}`;
-    const content = canonicalText(await getText(url, timeout));
+    const content = canonicalText(await getFileText(entry.path, remote.ref, remote.viaApi, timeout));
     ensureActive(control);
     if (sha256Hex(content) !== entry.sha256) throw new Error(`${entry.path}: SHA-256 does not match the manifest`);
     if (utf8Length(content) !== entry.size) throw new Error(`${entry.path}: size does not match the manifest`);
