@@ -2599,6 +2599,14 @@ export default class Spaces extends View {
   createdSpace(before, request) {
     const machine = request.machine ?? null;
     const created = spaces().filter((space) => !before.has(space.id) && (space.machine ?? null) === machine);
+    // A Parked reopen changes both group membership and the drawer. Do not
+    // guess from an active space or a matching name while the folder is pending.
+    if (request.parkKey) {
+      const folder = normPath(request.parkKey.folder);
+      if (!folder) return null;
+      const matches = created.filter((space) => normPath(space.folder) === folder);
+      return matches.length === 1 ? matches[0] : null;
+    }
     // Another client can open a space on the same machine while this one waits;
     // a requested folder or name identifies ours better than "the newest one".
     if (request.folder) {
