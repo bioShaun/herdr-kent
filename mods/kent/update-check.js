@@ -90,6 +90,15 @@ async function getText(url, timeout = null) {
   return response.text();
 }
 
+// raw.githubusercontent.com is unreachable on some networks; the contents API
+// on api.github.com serves the same bytes with the raw media type.
+async function apiText(path, ref, timeout = null) {
+  const url = `https://api.github.com/repos/${REPO}/contents/${path}?ref=${ref}`;
+  const response = await withTimeout(fetch(url, { headers: { "User-Agent": USER_AGENT, "Accept": "application/vnd.github.raw+json" } }), timeout);
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  return response.text();
+}
+
 async function remoteManifest(timeout = null) {
   let ref = REF;
   try {
@@ -104,7 +113,11 @@ async function remoteManifest(timeout = null) {
     ref = REF;
   }
   let raw = null;
-  if (ref !== REF) raw = await getText(`https://raw.githubusercontent.com/${REPO}/${ref}/${MANIFEST}`, timeout).catch(() => null);
+  if (ref !== REF) {
+    raw = await apiText(MANIFEST, ref, timeout).catch(() => null);
+    if (!raw) raw = await getText(`https://raw.githubusercontent.com/${REPO}/${ref}/${MANIFEST}`, timeout).catch(() => null);
+  }
+  if (!raw) raw = await apiText(MANIFEST, REF, timeout).catch(() => null);
   if (!raw) raw = await getText(`https://raw.githubusercontent.com/${REPO}/${REF}/${MANIFEST}?t=${Date.now()}`, timeout);
   const manifest = JSON.parse(raw);
   if (!manifest || typeof manifest !== "object" || typeof manifest.version !== "string" || !Array.isArray(manifest.files)) {

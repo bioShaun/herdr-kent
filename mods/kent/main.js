@@ -4,7 +4,8 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle, InputState, Input } from "gpui-base";
-import { spaces, machines, panes, agents, run, openOverlay, closeOverlay, props, exec, hc, theme, shared, setShared, watchFolder, window, layout, nextCommand, checking, settings } from "herdr";
+import { spaces, machines, panes, agents, run, openOverlay, closeOverlay, props, exec, hc, theme, shared, setShared, watchFolder, window, layout, nextCommand, checking, settings, setBadge, setWindowTitle, appHome, readTextFile, writeTextFile, pickFiles, notify } from "herdr";
+import * as herdrApi from "herdr";
 import { iconChip } from "./icon-chip.js";
 import { checkKentUpdate } from "./update-check.js";
 
@@ -26,7 +27,18 @@ function place(s, ps) {
   const tabs = new Set((s.tabs ?? []).map((c) => c.id));
   return ps.find((p) => tabs.has(p.tab) && p.cwd)?.cwd || s.folder;
 }
-const rowHeight = ({ tree }) => (tree ? 26 : 28);
+const layoutOption = (key, fallback) => {
+  try {
+    const read = typeof herdrApi === "undefined" ? null : herdrApi.layoutOptions;
+    const values = typeof read === "function" ? read() : null;
+    return values && Object.prototype.hasOwnProperty.call(values, key) ? values[key] : fallback;
+  } catch {
+    return fallback;
+  }
+};
+const compactDensity = () => layoutOption("density", "cozy") === "compact";
+const parkedVisible = () => layoutOption("parked", true) !== false;
+const rowHeight = ({ tree }, compact = compactDensity()) => compact ? 24 : (tree ? 26 : 28);
 const RAIL_CELL = 32;
 // A space's name never shrinks below this, so a short one ("api") stays readable
 // instead of turning into an ellipsis next to a long branch.
@@ -123,6 +135,7 @@ const VERSIONS_KEY = "kent.groups.sync.versions";
 const PROJECTS_KEY = "kent.projects.v1";
 const PARKED_FOLDED_KEY = "kent.parked.folded";
 const REVEAL_MACHINE_KEY = "kent.reveal-machine";
+const SWITCHER_MRU_KEY = "kent.switcher.mru";
 const EVENTS_WAIT = 600000;
 const SYNC_SAFETY = 60000;
 const PROJECT_CAP = 50;
@@ -137,6 +150,136 @@ const spaceCreations = new Map(); // machine/null -> in-flight creations on it
 const normPath = (path) => (typeof path === "string" ? path.replace(/\\/g, "/").replace(/\/+$/, "") : "");
 const projectKeyOf = (machine, folder) => `${machine ?? ""}\u0000${normPath(folder)}`;
 const projectTail = (folder) => base(String(folder ?? "").replace(/\\/g, "/")) || folder;
+
+function fuzzyScore(query, text) {
+  query = String(query ?? "").trim().toLocaleLowerCase();
+  const hay = String(text ?? "").toLocaleLowerCase();
+  if (!query) return 0;
+  if (!hay) return null;
+  let need = 0;
+  let score = 0;
+  let first = -1;
+  let last = -2;
+  for (let i = 0; i < hay.length && need < query.length; i += 1) {
+    if (hay[i] !== query[need]) continue;
+    if (first < 0) first = i;
+    score += 4;
+    if (last === i - 1) score += 8;
+    if (i === 0 || /[\s\-_./\\]/.test(hay[i - 1] ?? "")) score += 5;
+    last = i;
+    need += 1;
+  }
+  if (need < query.length) return null;
+  return score - first * 0.5 - hay.length * 0.01;
+}
+
+function fuzzyBest(query, fields) {
+  let best = null;
+  for (const [index, field] of fields.entries()) {
+    const score = fuzzyScore(query, field);
+    if (score === null) continue;
+    const weighted = score - index * 1.5;
+    if (best === null || weighted > best) best = weighted;
+  }
+  return best;
+}
+
+function portableGroupExport(machine, data, sp = spaces()) {
+  machine = machine ?? null;
+  const byBare = new Map();
+  for (const space of sp) {
+    if ((space.machine ?? null) === machine) byBare.set(bareSpaceId(space.id, machine), space);
+  }
+  const membership = {};
+  for (const group of data.groups ?? []) {
+    membership[group.id] = (data.in?.[group.id] ?? []).map((id) => {
+      const space = byBare.get(id);
+      return space ? {
+        folder: space.folder ?? null,
+        name: space.name ?? "",
+        named: Boolean(space.named),
+      } : { missing: true };
+    }).filter((item) => !item.missing);
+  }
+  return {
+    schema: 1,
+    machine: machine ?? "local",
+    exportedAt: new Date().toISOString(),
+    groups: (data.groups ?? []).map((g) => ({ id: g.id, name: g.name, folded: Boolean(g.folded) })),
+    in: membership,
+    defaultFolded: Boolean(data.defaultFolded),
+    projects: (data.projects ?? []).map((p) => ({ ...p })),
+  };
+}
+
+function validateGroupImport(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("The file is not a Kent group export.");
+  if (raw.schema !== 1) throw new Error("Unsupported Kent group export schema.");
+  if (!Array.isArray(raw.groups)) throw new Error("The export has no groups array.");
+  if (!raw.in || typeof raw.in !== "object" || Array.isArray(raw.in)) throw new Error("The export has no membership object.");
+  const groups = [];
+  const ids = new Set();
+  for (const group of raw.groups) {
+    if (!group || typeof group.id !== "string" || !group.id || typeof group.name !== "string" || !group.name.trim()) {
+      throw new Error("A group entry is missing its id or name.");
+    }
+    if (ids.has(group.id)) throw new Error(`The export repeats group ${group.id}.`);
+    ids.add(group.id);
+    groups.push({ id: group.id, name: group.name, folded: Boolean(group.folded) });
+  }
+  const membership = {};
+  for (const [gid, list] of Object.entries(raw.in)) {
+    if (!ids.has(gid)) throw new Error(`Membership refers to missing group ${gid}.`);
+    if (!Array.isArray(list)) throw new Error(`Membership for ${gid} is not a list.`);
+    membership[gid] = list.map((item) => {
+      if (typeof item === "string") return item;
+      if (!item || typeof item !== "object") throw new Error("A membership entry is neither a space id nor a portable space description.");
+      return {
+        folder: typeof item.folder === "string" ? item.folder : null,
+        name: typeof item.name === "string" ? item.name : "",
+        named: Boolean(item.named),
+      };
+    });
+  }
+  for (const group of groups) membership[group.id] ??= [];
+  const projects = Array.isArray(raw.projects) ? raw.projects.map(cleanProject).filter(Boolean) : [];
+  return {
+    schema: 1,
+    machine: typeof raw.machine === "string" ? raw.machine : "local",
+    groups,
+    in: membership,
+    defaultFolded: Boolean(raw.defaultFolded),
+    projects,
+  };
+}
+
+function importedSpaceMatch(member, machine, sp = spaces()) {
+  machine = machine ?? null;
+  const mine = sp.filter((space) => (space.machine ?? null) === machine);
+  if (typeof member === "string") return null;
+  const folder = normPath(member?.folder);
+  if (folder) {
+    const hit = mine.find((space) => normPath(space.folder) === folder);
+    if (hit) return hit;
+  }
+  const name = String(member?.name ?? "");
+  if (name) return mine.find((space) => space.name === name) ?? null;
+  return null;
+}
+
+function validProjectTemplates(raw) {
+  const list = Array.isArray(raw) ? raw : raw?.projects;
+  if (!Array.isArray(list)) throw new Error("kent.projects.json must be a list or have a projects list.");
+  return list.map((item) => {
+    if (!item || typeof item.name !== "string" || !item.name.trim() || typeof item.folder !== "string" || !normPath(item.folder)) return null;
+    return {
+      name: item.name,
+      folder: item.folder,
+      group: typeof item.group === "string" && item.group.trim() ? item.group.trim() : null,
+      argv: Array.isArray(item.argv) ? item.argv.filter((part) => typeof part === "string") : null,
+    };
+  }).filter(Boolean);
+}
 
 // The drawer is read on every render; reparse only when the stored text changed.
 // Callers must not mutate the returned object — writeProjectCache copies it.
@@ -1060,9 +1203,11 @@ async function waitGroupDocEvent() {
     ].join("\n");
     r = await exec("powershell", ["-NoProfile", "-Command", command], { timeout: EVENTS_WAIT });
   } else {
-    // `sh` waits for every process in a pipeline, so letting awk exit after a
-    // matching line would keep `hc` alive until it next writes. Run the
-    // producer against a FIFO instead and stop it once awk has the line.
+    // `sh` waits for every process in a pipeline, so letting the reader exit
+    // after a matching line would keep `hc` alive until it next writes. Run the
+    // producer against a FIFO instead and stop it once a line is in hand. The
+    // shell's read builtin consumes one byte at a time, unlike awk, which
+    // buffers pipe input until EOF on mawk (the default awk on Debian/Ubuntu).
     const script = [
       `d=$(mktemp -d) || exit 1`,
       `pid=`,
@@ -1074,14 +1219,16 @@ async function waitGroupDocEvent() {
       `mkfifo "$d/events" || exit 1`,
       `hc events --doc ${JSON.stringify(doc)} --json 2>"$d/err" >"$d/events" &`,
       `pid=$!`,
-      `awk 'BEGIN { first = 1; hit = 0 }`,
-      `{`,
-      `  if (first) { first = 0; next }`,
-      `  if ($0 ~ /"method"[[:space:]]*:[[:space:]]*"missed"/) { print; hit = 1; exit }`,
-      `  if ($0 ~ /"method"[[:space:]]*:[[:space:]]*"event"/ && $0 ~ /"type"[[:space:]]*:[[:space:]]*"doc"/) { print; hit = 1; exit }`,
-      `}`,
-      `END { exit (hit ? 0 : 1) }' < "$d/events"`,
-      `hit=$?`,
+      `hit=1`,
+      `first=1`,
+      `while IFS= read -r line || [ -n "$line" ]; do`,
+      `  if [ "$first" = 1 ]; then first=0; continue; fi`,
+      `  flat=$(printf '%s' "$line" | tr -d '[:space:]')`,
+      `  case "$flat" in`,
+      `    *'"method":"missed"'*) printf '%s\\n' "$line"; hit=0; break ;;`,
+      `    *'"method":"event"'*'"type":"doc"'*) printf '%s\\n' "$line"; hit=0; break ;;`,
+      `  esac`,
+      `done < "$d/events"`,
       `kill "$pid" 2>/dev/null`,
       `wait "$pid" 2>/dev/null`,
       `pid=`,
@@ -1165,6 +1312,7 @@ function adoptRemote(st, authoritative, version) {
   } else st.regressionSince = 0;
   const before = JSON.stringify({ groups: st.data.groups, in: st.data.in, defaultFolded: st.data.defaultFolded });
   const beforeProjects = JSON.stringify(st.data.projects);
+  const firstLoad = !st.loaded;
   st.version = version;
   st.loaded = true;
   st.error = null;
@@ -1177,7 +1325,9 @@ function adoptRemote(st, authoritative, version) {
   // current is what lets Kent behave like the old local version while a core
   // is unreachable or too old for documents.
   if (after !== before) writeLegacySnapshot();
-  if (JSON.stringify(st.data.projects) !== beforeProjects) writeProjectCache(st.machine, st.data.projects);
+  const projectsChanged = JSON.stringify(st.data.projects) !== beforeProjects;
+  if (projectsChanged) writeProjectCache(st.machine, st.data.projects);
+  return firstLoad || reset || after !== before || projectsChanged;
 }
 
 async function processGroupOp(st, op) {
@@ -1328,13 +1478,15 @@ function refreshGroupDocs(cx, { hiddenOk = false } = {}) {
           method: "doc.get",
           params: { name: GROUP_DOC, on: st.machine ?? null },
         })));
+        let changed = false;
         targets.forEach((st, i) => {
           try {
             const result = unwrapRpc(responses[i]);
-            adoptRemote(st, normalizeMachineData(result.value, st.machine), result.version);
+            changed = adoptRemote(st, normalizeMachineData(result.value, st.machine), result.version) === true || changed;
             st.refreshAfter = 0;
           } catch (e) { pollError(st, e); }
         });
+        groupSync.lastPollChanged = changed;
       } catch (e) {
         if (!groupSync.rpcWarned) {
           console.log(`kent: group sync poll failed: ${e.message ?? e}`);
@@ -1347,7 +1499,8 @@ function refreshGroupDocs(cx, { hiddenOk = false } = {}) {
       const pending = groupSync.refreshPending;
       groupSync.refreshPending = false;
       if (pending) refreshGroupDocs(cx, { hiddenOk: true });
-      cx.notify();
+      if (pending || groupSync.lastPollChanged !== false) cx.notify();
+      groupSync.lastPollChanged = null;
     }
   });
 }
@@ -1391,7 +1544,10 @@ function startGroupDocEvents(cx, generation) {
         }
         groupSync.eventsLive = true;
         groupSync.safetyPollAfter = Date.now() + SYNC_SAFETY;
-        if (ev?.type === "idle") continue;
+        if (ev?.type === "idle") {
+          await cx.sleep(1000);
+          continue;
+        }
         // Snapshots do not include documents; a missed or reconnect requires a
         // refetch of every watched machine. A named doc event can be narrower,
         // but a full refresh is still correct and cheap.
@@ -1504,6 +1660,32 @@ function programIcon(p, t) {
 export default class Spaces extends View {
   init(_props, cx) {
     const p = props() ?? _props ?? {};
+    if (p.role === "switcher") {
+      this.switcher = p;
+      this.switcherText = "";
+      this.switcherAt = 0;
+      this.input = InputState.new({ value: "", placeholder: "Go to space" });
+      this.input.on("change", (_e, cx) => {
+        this.switcherText = this.input.value();
+        this.switcherAt = 0;
+        cx.notify();
+      });
+      this.input.on("submit", (e, cx) => this.chooseSwitcher(cx, Boolean(e?.modifiers?.control || e?.secondary)));
+      this.input.focus();
+      cx.timer.after(80, () => this.input.focus());
+      this.handle = cx.focus_handle();
+      this.git = {};
+      this.shown = new Set(spaces().map((space) => space.id));
+      this.born = {};
+      return;
+    }
+    if (p.role === "import" || p.role === "templates") {
+      this.actionProps = p;
+      this.at = 0;
+      this.handle = cx.focus_handle();
+      this.handle.focus();
+      return;
+    }
     if (p.role === "prompt") {
       this.prompt = p;
       this.input = InputState.new({ value: p.value ?? "", placeholder: "Group name" });
@@ -1601,6 +1783,13 @@ export default class Spaces extends View {
           if (c === "next" || c === "prev") this.step(c === "next" ? 1 : -1);
           else if (/^select[1-9]$/.test(c)) this.selectSeen(Number(c.slice(6)));
           else if (c === "filter") this.toggleFilter(cx);
+          else if (c === "switcher") this.openSwitcher();
+          else if (c === "export-groups") await this.exportGroups(cx);
+          else if (c === "import-groups") await this.pickGroupImport(cx);
+          else if (c === "project-templates") await this.openProjectTemplates(cx);
+          else if (c === "peek") this.peekActiveAgent();
+          else if (c === "next-blocked") this.jumpBlocked(1);
+          else if (c === "prev-blocked") this.jumpBlocked(-1);
           else if (c === "new-space") this.newSpaceHere(cx);
           else if (c === "menu") {
             const active = spaces().find((space) => space.active);
@@ -1647,6 +1836,34 @@ export default class Spaces extends View {
   selectSeen(n) {
     const id = (this.seen ?? [])[n - 1];
     if (id) run("space.select", { id });
+  }
+
+  blockedAgents() {
+    return agents()
+      .filter((a) => a.status === "blocked")
+      .sort((x, y) => (y.seq ?? 0) - (x.seq ?? 0) || x.address.localeCompare(y.address));
+  }
+
+  jumpBlocked(dir) {
+    const blocked = this.blockedAgents();
+    if (!blocked.length) return;
+    const at = blocked.findIndex((a) => a.focused);
+    const next = at === -1
+      ? (dir > 0 ? 0 : blocked.length - 1)
+      : (((at + dir) % blocked.length) + blocked.length) % blocked.length;
+    const target = blocked[next];
+    setShared(REVEAL_MACHINE_KEY, { machine: agentMachine(target.address), at: Date.now() });
+    run("pane.focus", { pane: target.pane });
+  }
+
+  peekActiveAgent() {
+    const all = agents();
+    const active = spaces().find((space) => space.active);
+    const inActive = all.filter((a) => active && a.space === active.id);
+    const target = all.find((a) => a.focused)
+      ?? inActive.find((a) => a.status === "blocked" || a.status === "done")
+      ?? inActive[0];
+    if (target) run("terminal.peek", { terminal: target.address });
   }
 
   knownSpace(space, at = Date.now(), folder = space.folder) {
@@ -2428,6 +2645,7 @@ export default class Spaces extends View {
       const args = { machine: request.machine ?? "", focus: true };
       if (request.folder) args.folder = request.folder;
       if (request.name) args.name = request.name;
+      if (request.argv) args.argv = request.argv;
       run("space.new", args);
       let created = this.createdSpace(before, request);
       // The document usually changes after the initiating event returns, not inside it.
@@ -2517,9 +2735,334 @@ export default class Spaces extends View {
     });
   }
 
+  activeMachine() {
+    return spaces().find((space) => space.active)?.machine ?? null;
+  }
+
+  async writeGroupExport(machine) {
+    machine = machine ?? null;
+    const payload = portableGroupExport(machine, machineStore(machine).data);
+    const safe = (machine ?? "local").replace(/[^a-z0-9_-]+/gi, "_");
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+    const path = `${appHome()}/kent-groups-${safe}-${stamp}.json`;
+    await writeTextFile(path, `${JSON.stringify(payload, null, 2)}\n`, null);
+    return { path, payload };
+  }
+
+  async exportGroups(cx) {
+    try {
+      const { path, payload } = await this.writeGroupExport(this.activeMachine());
+      notify({ title: "Kent groups exported", body: `${payload.groups.length} groups written to ${path}` });
+    } catch (e) {
+      this.showNotice(`Couldn't export groups: ${e.message ?? e}`, cx);
+    }
+  }
+
+  importSummary(data, machine) {
+    let entries = 0;
+    let matched = 0;
+    for (const group of data.groups) {
+      for (const member of data.in[group.id] ?? []) {
+        entries += 1;
+        if (importedSpaceMatch(member, machine)) matched += 1;
+      }
+    }
+    return { groups: data.groups.length, entries, matched, unmatched: entries - matched, projects: data.projects.length };
+  }
+
+  unmatchedImportEntries(data, machine) {
+    const missing = [];
+    for (const group of data.groups) {
+      for (const member of data.in[group.id] ?? []) {
+        if (!importedSpaceMatch(member, machine)) missing.push(`${member?.name || member?.folder || "unnamed space"} (${group.name})`);
+      }
+    }
+    return missing;
+  }
+
+  async pickGroupImport(cx) {
+    try {
+      const files = await pickFiles({ prompt: "Import Kent groups", multiple: false });
+      const path = files?.[0];
+      if (!path) return;
+      const text = await readTextFile(path);
+      const data = validateGroupImport(JSON.parse(text ?? ""));
+      const machine = this.activeMachine();
+      const summary = this.importSummary(data, machine);
+      summary.missing = this.unmatchedImportEntries(data, machine);
+      openOverlay({
+        mod: "kent",
+        kind: "dialog",
+        width: 430,
+        height: 300,
+        props: { role: "import", import: data, path, machine, summary },
+      });
+    } catch (e) {
+      this.showNotice(`Couldn't import groups: ${e.message ?? e}`, cx);
+    }
+  }
+
+  applyImport(data, machine, replace = false) {
+    machine = machine ?? null;
+    const current = machineStore(machine).data;
+    const idMap = {};
+    if (replace) {
+      for (const group of current.groups) enqueueGroupOp(machine, { type: "delete", id: group.id }, { label: "replace groups" });
+      for (const project of current.projects ?? []) enqueueGroupOp(machine, { type: "unpark", folder: project.folder }, { label: "replace parked folders" });
+    }
+    for (const group of data.groups) {
+      const existing = !replace ? current.groups.find((g) => g.id === group.id || g.name === group.name) : null;
+      const target = existing?.id ?? group.id;
+      idMap[group.id] = target;
+      if (!existing) {
+        const clash = current.groups.some((g) => g.id === target) && !replace;
+        const id = clash ? groupId() : target;
+        idMap[group.id] = id;
+        enqueueGroupOp(machine, { type: "create", id, name: group.name }, { label: "import group" });
+      }
+      enqueueGroupOp(machine, { type: "fold", id: idMap[group.id], folded: Boolean(group.folded) }, { label: "import group fold" });
+    }
+    let skipped = 0;
+    for (const group of data.groups) {
+      for (const member of data.in[group.id] ?? []) {
+        const space = importedSpaceMatch(member, machine);
+        if (!space) { skipped += 1; continue; }
+        enqueueGroupOp(machine, {
+          type: "assign",
+          space: bareSpaceId(space.id, machine),
+          targetGroup: idMap[group.id] ?? null,
+          targetId: null,
+          after: true,
+        }, { label: "import group membership" });
+      }
+    }
+    enqueueGroupOp(machine, { type: "fold", defaultGroup: true, folded: Boolean(data.defaultFolded) }, { label: "import default fold" });
+    for (const project of [...data.projects].reverse()) {
+      enqueueGroupOp(machine, { type: "park", item: { ...project, group: idMap[project.group] ?? project.group ?? null } }, { label: "import parked folder" });
+    }
+    return skipped;
+  }
+
+  async runImport(replace) {
+    const p = this.actionProps ?? {};
+    closeOverlay(p.overlay);
+    try {
+      if (replace) await this.writeGroupExport(p.machine ?? null);
+      const skipped = this.applyImport(p.import, p.machine ?? null, replace);
+      const missing = this.unmatchedImportEntries(p.import, p.machine ?? null);
+      const detail = missing.length ? `${missing.length} skipped: ${missing.slice(0, 3).join(", ")}${missing.length > 3 ? ", …" : ""}` : "Import queued.";
+      notify({ title: replace ? "Kent groups replaced" : "Kent groups merged", body: detail });
+    } catch (e) {
+      notify({ title: "Kent import failed", body: e.message ?? String(e), level: "error" });
+    }
+  }
+
+  async openProjectTemplates(cx) {
+    try {
+      const text = await readTextFile(`${appHome()}/kent.projects.json`).catch(() => null);
+      const templates = validProjectTemplates(JSON.parse(text ?? "[]"));
+      if (!templates.length) {
+        this.showNotice("No project templates found in kent.projects.json.", cx);
+        return;
+      }
+      openOverlay({ mod: "kent", kind: "popup", width: 430, props: { role: "templates", templates, machine: this.activeMachine() } });
+    } catch (e) {
+      this.showNotice(`Couldn't read project templates: ${e.message ?? e}`, cx);
+    }
+  }
+
+  openProjectTemplate(item, machine, cx) {
+    machine = machine ?? null;
+    const folder = normPath(item.folder);
+    const existing = spaces().find((space) => (space.machine ?? null) === machine && normPath(space.folder) === folder);
+    const store = readStore();
+    let group = item.group ? store.groups.find((g) => (g.machine ?? null) === machine && g.name === item.group) : defaultGroupFor(machine, machineStore(machine).data);
+    if (item.group && !group) {
+      group = { id: groupId(), name: item.group, folded: false, machine };
+      enqueueGroupOp(machine, { type: "create", id: group.id, name: group.name }, { label: "create template group" });
+    }
+    if (existing) {
+      if (group?.id) this.assignToGroup(existing.id, group.id);
+      run("space.select", { id: existing.id });
+      return;
+    }
+    this.newSpaceInGroup(group ?? defaultGroupFor(machine, machineStore(machine).data), machine, cx, {
+      folder: item.folder,
+      name: item.name,
+      argv: item.argv?.length ? item.argv : null,
+    });
+  }
+
+  renderImportDialog() {
+    const t = theme();
+    const p = this.actionProps ?? {};
+    const s = p.summary ?? {};
+    const button = (label, action, danger = false) => div().px(10).h(28).rounded(7).flex().items_center().cursor_pointer()
+      .text_color(danger ? t.blocked : t.foreground).bg(danger ? t.blocked + "18" : t.raised).hover((x) => x.bg(t.hover))
+      .on_click(action).child(label);
+    return v_flex().track_focus(this.handle).size_full().p(14).gap(10).bg(t.popover).text_size(13)
+      .on_key_down((e) => { if (e.key === "escape") closeOverlay(p.overlay); })
+      .child(div().font_semibold().child("Import Kent groups?"))
+      .child(div().text_color(t.muted).child(`${s.groups ?? 0} groups · ${s.matched ?? 0}/${s.entries ?? 0} spaces matched · ${s.projects ?? 0} Parked`))
+      .when((s.unmatched ?? 0) > 0, (el) => el.child(div().text_color(t.blocked).child(`${s.unmatched} spaces have no current folder/name match and will be skipped.`)))
+      .children((s.missing ?? []).slice(0, 3).map((name) => div().max_w(380).truncate().text_size(11).text_color(t.dim).child(`· ${name}`)))
+      .when((s.missing ?? []).length > 3, (el) => el.child(div().text_size(11).text_color(t.dim).child("· …")))
+      .child(div().flex_1())
+      .child(h_flex().gap(8).justify_end()
+        .child(button("Cancel", () => closeOverlay(p.overlay)))
+        .child(button("Merge", () => this.runImport(false)))
+        .child(button("Replace", () => this.runImport(true), true)));
+  }
+
+  renderTemplates() {
+    const t = theme();
+    const p = this.actionProps ?? {};
+    const templates = p.templates ?? [];
+    return v_flex().track_focus(this.handle).w_full().p(7).gap(2).bg(t.popover).text_size(13)
+      .on_key_down((e, cx) => {
+        if (e.key === "down") this.at = Math.min(templates.length - 1, this.at + 1);
+        else if (e.key === "up") this.at = Math.max(0, this.at - 1);
+        else if (e.key === "enter" && templates[this.at]) { closeOverlay(p.overlay); this.openProjectTemplate(templates[this.at], p.machine, cx); }
+        else if (e.key === "escape") closeOverlay(p.overlay);
+        else return;
+        cx.notify();
+      })
+      .child(div().px(8).pb(5).text_size(11).text_color(t.dim).child("Open project template"))
+      .children(templates.map((item, i) => h_flex().h(34).px(8).rounded(7).items_center().gap(8)
+        .when(i === this.at, (el) => el.bg(t.selected))
+        .when(i !== this.at, (el) => el.hover((s) => s.bg(t.hover)))
+        .on_click((_e, cx) => { closeOverlay(p.overlay); this.openProjectTemplate(item, p.machine, cx); })
+        .child(div().flex_1().min_w(0).truncate().child(item.name))
+        .child(div().max_w(170).flex_none().truncate().text_size(11).text_color(t.dim).child(item.group ?? projectTail(item.folder)))));
+  }
+
+  openSwitcher() {
+    openOverlay({ mod: "kent", kind: "popup", width: 520, props: { role: "switcher" } });
+  }
+
+  switcherRows() {
+    const store = readStore();
+    return this.ordered(spaces(), panes(), machines(), store).map((row, index) => {
+      const w = row.w;
+      const gid = this.groupOf(w.id, w.machine ?? null, store);
+      const group = gid ? store.groups.find((g) => g.id === gid) : null;
+      return { w, index, group, git: row.g ?? null };
+    });
+  }
+
+  switcherMru() {
+    try {
+      const saved = JSON.parse(localStorage.getItem(SWITCHER_MRU_KEY) ?? "[]");
+      return Array.isArray(saved) ? saved.filter((id) => typeof id === "string").slice(0, 20) : [];
+    } catch { return []; }
+  }
+
+  rememberSwitcher(id) {
+    const next = [id, ...this.switcherMru().filter((x) => x !== id)].slice(0, 20);
+    try { localStorage.setItem(SWITCHER_MRU_KEY, JSON.stringify(next)); } catch {}
+  }
+
+  switcherResults() {
+    const rows = this.switcherRows();
+    const query = (this.switcherText ?? "").trim();
+    if (!query) {
+      const rank = new Map(this.switcherMru().map((id, index) => [id, index]));
+      return rows.sort((x, y) => (rank.get(x.w.id) ?? 1000) - (rank.get(y.w.id) ?? 1000) || x.index - y.index);
+    }
+    return rows.flatMap((row) => {
+      const machine = row.w.machine ?? "This computer";
+      const group = row.group?.name ?? "Default";
+      const score = fuzzyBest(query, [row.w.name, row.git?.repo, row.w.branch, machine, group, row.w.folder]);
+      return score === null ? [] : [{ ...row, score }];
+    }).sort((x, y) => y.score - x.score || x.index - y.index);
+  }
+
+  moveSwitcher(dir, cx) {
+    const count = this.switcherResults().length;
+    if (!count) return;
+    this.switcherAt = ((this.switcherAt + dir) % count + count) % count;
+    cx.notify();
+  }
+
+  chooseSwitcher(cx, peek = false) {
+    if (this.switcherChosen) return;
+    const row = this.switcherResults()[this.switcherAt];
+    if (!row) return;
+    this.switcherChosen = true;
+    closeOverlay(this.switcher?.overlay);
+    this.rememberSwitcher(row.w.id);
+    const agent = peek ? agents().find((a) => a.space === row.w.id) : null;
+    if (agent) run("terminal.peek", { terminal: agent.address });
+    else run("space.select", { id: row.w.id });
+  }
+
+  renderSwitcher() {
+    const t = theme();
+    const results = this.switcherResults();
+    if (this.switcherAt >= results.length) this.switcherAt = Math.max(0, results.length - 1);
+    const start = Math.max(0, Math.min(this.switcherAt - 5, results.length - 12));
+    const shown = results.slice(start, start + 12);
+    return v_flex()
+      .id("kent-switcher")
+      .track_focus(this.handle)
+      .w_full()
+      .p(8)
+      .gap(6)
+      .bg(t.popover)
+      .text_size(13)
+      .on_key_down((event, cx) => {
+        const key = String(event.key ?? "").toLocaleLowerCase();
+        if (key === "down") this.moveSwitcher(1, cx);
+        else if (key === "up") this.moveSwitcher(-1, cx);
+        else if (key === "enter") this.chooseSwitcher(cx, Boolean(event.modifiers?.control));
+        else if (key === "escape") closeOverlay(this.switcher?.overlay);
+        else return;
+        cx.stop_propagation();
+      })
+      .child(h_flex().h(32).px(8).gap(7).items_center().rounded(7).border_1().border_color(t.input).bg(t.background)
+        .child(svg("mods/workspace-chrome/search.svg").size(13).flex_none().text_color(t.dim))
+        .child(Input.new(this.input).flex_1().h(28).text_size(13).text_color(t.foreground)))
+      .when(results.length === 0, (el) => el.child(div().px(8).py(10).text_color(t.dim).child("No matching spaces")))
+      .children(shown.map((row, i) => {
+        const machine = row.w.machine ?? "This computer";
+        const group = row.group?.name ?? "Default";
+        return h_flex()
+          .id(`kent-switch-${row.w.id}`)
+          .h(42)
+          .px(8)
+          .gap(8)
+          .rounded(7)
+          .items_center()
+          .when(start + i === this.switcherAt, (el) => el.bg(t.selected))
+          .when(start + i !== this.switcherAt, (el) => el.hover((s) => s.bg(t.hover)))
+          .on_hover((on, cx) => { if (on) { this.switcherAt = start + i; cx.notify(); } })
+          .on_click((_e, cx) => { this.switcherAt = start + i; this.chooseSwitcher(cx); })
+          .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(row.w.name))
+          .child(div().max_w(190).flex_none().truncate().text_size(11).text_color(t.dim).child(`${group} · ${machine}`));
+      }));
+  }
+
+  syncNeedsYouBadge(count) {
+    const enabled = shared("kent.badge") !== false;
+    const badge = enabled && count > 0 ? String(count) : null;
+    const title = enabled && count > 0 ? `Kent · ${count} need you` : null;
+    if (badge !== (this.badgeText ?? null)) {
+      this.badgeText = badge;
+      if (typeof setBadge === "function") setBadge(badge);
+    }
+    if (title !== (this.windowTitle ?? null)) {
+      this.windowTitle = title;
+      if (typeof setWindowTitle === "function") setWindowTitle(title);
+    }
+  }
+
   close() {
     this.input?.release();
     this.filterInput?.release();
+    if (this.badgeText != null && typeof setBadge === "function") setBadge(null);
+    if (this.windowTitle != null && typeof setWindowTitle === "function") setWindowTitle(null);
+    this.badgeText = null;
+    this.windowTitle = null;
     if (groupSync.owners.delete(this) && !groupSync.owners.size) stopGroupSync();
   }
 
@@ -2671,7 +3214,7 @@ export default class Spaces extends View {
         positions.set(r.w.id, i);
         this.positionOf[r.w.id] = i;
         visible.push(r.w.id);
-        meta.push({ id: r.w.id, machine, h: 26 });
+        meta.push({ id: r.w.id, machine, h: this.dense ? 24 : 26 });
         return draw({ ...r, group: null }, base + i);
       });
       return { items, positions, visible, meta };
@@ -2738,16 +3281,16 @@ export default class Spaces extends View {
     for (const entry of entries) {
       if (entry.kind === "head") {
         items.push(this.groupHead(entry.g, entry.members, machine, t, entry.total));
-        meta.push({ groupHead: true, group: entry.g.id, virtual: Boolean(entry.g.virtual), machine, h: 30 });
+        meta.push({ groupHead: true, group: entry.g.id, virtual: Boolean(entry.g.virtual), machine, h: this.dense ? 28 : 30 });
       } else if (entry.kind === "parked-head") {
         items.push(this.parkedHead(machine, entry.count, entry.folded, t));
-        meta.push({ parkedHead: true, machine, h: 30 });
+        meta.push({ parkedHead: true, machine, h: this.dense ? 28 : 30 });
       } else if (entry.kind === "parked") {
         items.push(this.parkedRow(entry.project, machine, t, entry.index));
-        meta.push({ parked: true, machine, h: 28 });
+        meta.push({ parked: true, machine, h: this.dense ? 24 : 28 });
       } else {
         items.push(draw({ ...entry.r, group: entry.group }, entry.n));
-        meta.push({ id: entry.r.w.id, group: entry.group, machine, h: rowHeight(entry.r) });
+        meta.push({ id: entry.r.w.id, group: entry.group, machine, h: rowHeight(entry.r, this.dense) });
       }
     }
     return { items, positions, visible, meta };
@@ -2769,7 +3312,7 @@ export default class Spaces extends View {
     ].filter(Boolean).join(", ");
     return h_flex()
       .id(`kent-group-${machine ?? "local"}-${g.id}`)
-      .h(24)
+      .h(this.dense ? 22 : 24)
       .mt(5)
       .mb(1)
       .px(8)
@@ -2884,6 +3427,7 @@ export default class Spaces extends View {
   }
 
   parkedFor(machine, sp, ps) {
+    if (this.showParked === false) return [];
     const entries = projectEntries(machine);
     if (!entries.length) return [];
     const open = new Set();
@@ -2905,7 +3449,7 @@ export default class Spaces extends View {
     const key = machine ?? "";
     return h_flex()
       .id(`kent-parked-${machine ?? "local"}`)
-      .h(24)
+      .h(this.dense ? 22 : 24)
       .mt(5)
       .mb(1)
       .px(8)
@@ -2936,7 +3480,7 @@ export default class Spaces extends View {
     const showTail = title !== tail;
     return h_flex()
       .id(`kent-parked-row-${machine ?? "local"}-${index}`)
-      .h(28)
+      .h(this.dense ? 24 : 28)
       .px(8)
       .gap(8)
       .items_center()
@@ -3378,7 +3922,7 @@ export default class Spaces extends View {
       .relative()
       .id(`space-${w.id}`)
       .px(8)
-      .h(rowHeight({ tree }))
+      .h(rowHeight({ tree }, this.dense))
       .flex_none()
       .justify_center()
       .rounded(8)
@@ -3447,7 +3991,7 @@ export default class Spaces extends View {
           .child(div().flex_initial().min_w(SIDE_MIN).truncate()
             .when(w.name.length > LONG_NAME, (el) => el.text_ellipsis_middle())
             .text_color(on ? t.foreground : t.muted).tooltip(nameTip(w)).child(w.name))
-          .child(g ? this.gitTail(g, tree, w.name, t) : div().flex_1())
+          .child(g && !this.dense ? this.gitTail(g, tree, w.name, t) : div().flex_1())
           .when(w.status === "blocked" || w.status === "done", el => el.child(div().size(7).rounded(4).flex_none().bg(t[w.status]))),
       );
   }
@@ -3458,7 +4002,7 @@ export default class Spaces extends View {
       .id(`space-${w.id}`)
       .relative()
       .w(RAIL_CELL)
-      .h(26)
+      .h(this.dense ? 24 : 26)
       .rounded(6)
       .justify_center()
       .items_center()
@@ -3471,9 +4015,14 @@ export default class Spaces extends View {
   }
 
   render() {
+    if (this.actionProps?.role === "import") return this.renderImportDialog();
+    if (this.actionProps?.role === "templates") return this.renderTemplates();
+    if (this.switcher) return this.renderSwitcher();
     if (this.menuProps) return this.renderMenu();
     if (this.prompt) return this.renderPrompt();
     const t = theme();
+    this.dense = compactDensity();
+    this.showParked = parkedVisible();
     const collapsed = narrow();
     this.sidePx = find(layout(), "sidebar")?.size?.px ?? 268;
     const sp = spaces();
@@ -3486,6 +4035,7 @@ export default class Spaces extends View {
     const waiting = agents().filter((a) => a.status === "blocked");
     this.needsYou = waiting.length;
     this.firstBlockedSpace = waiting[0]?.space ?? null;
+    this.syncNeedsYouBadge(this.needsYou);
     const reveal = shared(REVEAL_MACHINE_KEY);
     if (reveal && reveal.at && reveal.at !== this.revealedMachineAt) {
       const key = reveal.machine ?? "";

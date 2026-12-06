@@ -5,6 +5,13 @@
     { "title": "New space group", "command": "kent.new-group", "words": "spaces folders organize labels" },
     { "title": "Group active space", "command": "kent.menu", "words": "spaces folders organize labels assign" },
     { "title": "Filter spaces", "command": "kent.filter", "words": "spaces find search filter" },
+    { "title": "Go to space…", "command": "kent.switcher", "words": "spaces fuzzy jump go switch search" },
+    { "title": "Export groups…", "command": "kent.export-groups", "words": "spaces groups export backup json" },
+    { "title": "Import groups…", "command": "kent.import-groups", "words": "spaces groups import restore json" },
+    { "title": "Open project template…", "command": "kent.project-templates", "words": "project template open folder group" },
+    { "title": "Peek active agent", "command": "kent.peek", "words": "agent preview terminal peek blocked" },
+    { "title": "Next blocked agent", "command": "kent.next-blocked", "words": "agent blocked attention next jump" },
+    { "title": "Previous blocked agent", "command": "kent.prev-blocked", "words": "agent blocked attention previous jump" },
     { "title": "New space here", "command": "kent.new-space", "words": "spaces create add active group" }
   ]
 }

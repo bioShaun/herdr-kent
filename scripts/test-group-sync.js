@@ -18,6 +18,7 @@ const VERSIONS_KEY = 'kent.groups.sync.versions';
 const PROJECTS_KEY = 'kent.projects.v1';
 
 function loadKent({ sharedData = {}, storage = {}, spacesList = [], machineList = [], agentsList = [], execImpl = null, runImpl = null, platform = null } = {}) {
+  const hostCalls = { badge: [], title: [] };
   let source = fs.readFileSync(MAIN, 'utf8');
   source = source.replace(/^import .*;\n/gm, '');
   source = source.replace(/export function /g, 'function ');
@@ -32,7 +33,8 @@ function loadKent({ sharedData = {}, storage = {}, spacesList = [], machineList 
     readProjects, projectEntries, rememberProject, forgetProject, projectKeyOf, normPath,
     agentMachine, agentsOnMachine, firstAgentOnMachine, parkedMachineNames,
     rememberTemporaryMachines, isTemporaryMachine, parseGroupDocEvent, eventsLookUnsupported,
-    waitGroupDocEvent, refreshGroupDocs, defaultGroupFor,
+    waitGroupDocEvent, refreshGroupDocs, defaultGroupFor, startGroupDocEvents,
+    fuzzyScore, fuzzyBest, portableGroupExport, validateGroupImport, importedSpaceMatch, validProjectTemplates,
   };`;
 
   const localStorage = {
@@ -60,6 +62,13 @@ function loadKent({ sharedData = {}, storage = {}, spacesList = [], machineList 
     layout: () => null,
     nextCommand: async () => new Promise(() => {}),
     checking: () => false,
+    setBadge: (text) => { hostCalls.badge.push(text); },
+    setWindowTitle: (title) => { hostCalls.title.push(title); },
+    appHome: () => '/tmp',
+    readTextFile: async () => null,
+    writeTextFile: async () => {},
+    pickFiles: async () => [],
+    notify: () => {},
     View: class {},
     div: () => { throw new Error('ui not available in test'); },
     svg: () => { throw new Error('ui not available in test'); },
@@ -71,7 +80,7 @@ function loadKent({ sharedData = {}, storage = {}, spacesList = [], machineList 
   };
   vm.createContext(context);
   vm.runInContext(source, context, { filename: 'main.js' });
-  return { kent: context.__kent, sharedData, storage, context };
+  return { kent: context.__kent, sharedData, storage, context, hostCalls };
 }
 
 function fakeCore({ fail = null, conflictOnce = false } = {}) {
@@ -964,6 +973,149 @@ async function testParkedCacheDoesNotRemigrate() {
   assert.deepEqual(JSON.parse(stale[PROJECTS_KEY] ?? '{}'), {});
 }
 
+function testGroupExportImportShapes() {
+  const { kent } = loadKent({
+    spacesList: [
+      { id: 'sp1', machine: null, folder: '/work/api', name: 'api', named: true },
+      { id: 'sp2', machine: null, folder: '/work/web', name: 'web', named: false },
+    ],
+  });
+  const data = {
+    groups: [{ id: 'g1', name: 'Work', folded: true }],
+    in: { g1: ['sp1', 'sp2', 'gone'] },
+    defaultFolded: true,
+    projects: [{ folder: '/work/api', name: 'api', named: true, group: 'g1', at: 1 }],
+  };
+  const exported = kent.portableGroupExport(null, data, kentSpacesFixture());
+  function kentSpacesFixture() {
+    return [
+      { id: 'sp1', machine: null, folder: '/work/api', name: 'api', named: true },
+      { id: 'sp2', machine: null, folder: '/work/web', name: 'web', named: false },
+    ];
+  }
+  assert.equal(exported.schema, 1);
+  assert.equal(exported.in.g1.length, 2, 'closed/missing space ids are not exported');
+  assert.equal(exported.in.g1[0].folder, '/work/api');
+  const valid = kent.validateGroupImport(JSON.parse(JSON.stringify(exported)));
+  assert.deepEqual(valid.groups, exported.groups);
+  assert.equal(valid.in.g1.length, 2);
+  assert.equal(kent.importedSpaceMatch(valid.in.g1[0], null, kentSpacesFixture()).id, 'sp1');
+  assert.equal(kent.importedSpaceMatch({ folder: '/none', name: 'none' }, null, kentSpacesFixture()), null);
+  assert.throws(() => kent.validateGroupImport({ schema: 1, groups: [], in: null }), /membership/);
+  assert.deepEqual(kent.validProjectTemplates([{ name: 'API', folder: '/work/api', group: 'Work', argv: ['pi'] }]), [
+    { name: 'API', folder: '/work/api', group: 'Work', argv: ['pi'] },
+  ]);
+}
+
+
+async function testImportReplaysThroughQueue() {
+  const core = fakeCore();
+  const spacesList = [
+    { id: 'sp1', machine: null, folder: '/work/api', name: 'api' },
+    { id: 'sp2', machine: null, folder: '/work/web', name: 'web' },
+  ];
+  const { kent } = loadKent({ spacesList, execImpl: core.exec });
+  const data = kent.validateGroupImport({
+    schema: 1,
+    machine: 'elsewhere',
+    groups: [
+      { id: 'g1', name: 'One', folded: true },
+      { id: 'g2', name: 'Two', folded: false },
+    ],
+    in: {
+      g1: [{ folder: '/work/api', name: 'api' }],
+      g2: [{ folder: '/work/web', name: 'web' }, { folder: '/missing', name: 'missing' }],
+    },
+    defaultFolded: true,
+    projects: [{ folder: '/work/api', name: 'api', named: true, group: 'g1', at: 1 }],
+  });
+  const view = new kent.Spaces();
+  const skipped = view.applyImport(data, null, false);
+  const st = kent.machineStore(null);
+  assert.equal(skipped, 1);
+  assert.equal(core.getDoc(null).version, 0, 'import does not overwrite the document directly');
+  assert.ok(st.queue.length >= 7, 'import is replayed as individual intents');
+  assert.deepEqual(st.queue.slice(0, 2).map((op) => op.intent.type), ['create', 'fold']);
+  while (st.queue.length) await kent.processGroupOp(st, st.queue.shift());
+  const doc = core.getDoc(null).value;
+  assert.deepEqual(doc.groups.map((g) => [g.id, g.name, g.folded]), [['g1', 'One', true], ['g2', 'Two', false]]);
+  assert.deepEqual(doc.in.g1, ['sp1']);
+  assert.deepEqual(doc.in.g2, ['sp2']);
+  assert.equal(doc.defaultFolded, true);
+  assert.equal(doc.projects[0].folder, '/work/api');
+  assert.equal(doc.projects[0].group, 'g1');
+}
+
+function testSwitcherScoring() {
+  const { kent } = loadKent();
+  assert.ok(kent.fuzzyScore('api', 'company-api') > 0);
+  assert.equal(kent.fuzzyScore('xyz', 'api'), null);
+  assert.ok(kent.fuzzyBest('api', ['api', '/tmp/other']) > kent.fuzzyBest('api', ['other', '/tmp/api']));
+}
+
+function testBlockedAgentCommands() {
+  const agentsList = [
+    { address: 't1', pane: 'p1', space: 'sp1', status: 'blocked', seq: 10, focused: false },
+    { address: 't2', pane: 'p2', space: 'sp2', status: 'blocked', seq: 30, focused: false },
+    { address: 't3', pane: 'p3', space: 'sp3', status: 'blocked', seq: 20, focused: false },
+    { address: 't4', pane: 'p4', space: 'sp1', status: 'working', seq: 40, focused: false },
+  ];
+  const runs = [];
+  const { kent } = loadKent({
+    agentsList,
+    spacesList: [{ id: 'sp1', machine: null, active: true }],
+    runImpl: (name, args) => runs.push([name, args]),
+  });
+  const view = new kent.Spaces();
+  assert.deepEqual(view.blockedAgents().map((a) => a.address), ['t2', 't3', 't1']);
+  view.jumpBlocked(1);
+  assert.deepEqual(runs.at(-1), ['pane.focus', { pane: 'p2' }]);
+  agentsList[1].focused = true;
+  view.jumpBlocked(1);
+  assert.deepEqual(runs.at(-1), ['pane.focus', { pane: 'p3' }]);
+  agentsList[1].focused = false;
+  agentsList[2].focused = true;
+  view.jumpBlocked(1);
+  assert.deepEqual(runs.at(-1), ['pane.focus', { pane: 'p1' }]);
+  agentsList[2].focused = false;
+  agentsList[0].focused = true;
+  view.jumpBlocked(-1);
+  assert.deepEqual(runs.at(-1), ['pane.focus', { pane: 'p3' }]);
+
+  agentsList[0].focused = false;
+  agentsList[2].focused = false;
+  view.peekActiveAgent();
+  assert.deepEqual(runs.at(-1), ['terminal.peek', { terminal: 't1' }], 'active-space blocked agent is peeked');
+  agentsList[3].focused = true;
+  view.peekActiveAgent();
+  assert.deepEqual(runs.at(-1), ['terminal.peek', { terminal: 't4' }], 'focused agent wins');
+}
+
+function testNeedsYouBadgeSync() {
+  const { kent, hostCalls, sharedData } = loadKent();
+  const view = new kent.Spaces();
+  view.syncNeedsYouBadge(0);
+  assert.deepEqual(hostCalls.badge, []);
+  assert.deepEqual(hostCalls.title, []);
+  view.syncNeedsYouBadge(1);
+  view.syncNeedsYouBadge(1);
+  assert.deepEqual(hostCalls.badge, ['1']);
+  assert.deepEqual(hostCalls.title, ['Kent · 1 need you']);
+  view.syncNeedsYouBadge(0);
+  assert.deepEqual(hostCalls.badge, ['1', null]);
+  assert.deepEqual(hostCalls.title, ['Kent · 1 need you', null]);
+  sharedData['kent.badge'] = false;
+  view.syncNeedsYouBadge(3);
+  assert.equal(hostCalls.badge.length, 2, 'disabled badge stays clear without extra calls');
+  delete sharedData['kent.badge'];
+  view.syncNeedsYouBadge(3);
+  assert.deepEqual(hostCalls.badge.at(-1), '3');
+  assert.deepEqual(hostCalls.title.at(-1), 'Kent · 3 need you');
+  view.close();
+  assert.deepEqual(hostCalls.badge.at(-1), null);
+  assert.deepEqual(hostCalls.title.at(-1), null);
+}
+
 function testAgentAndParkedMachines() {
   const agentsList = [
     { address: 'om36/t1', status: 'idle', space_name: 'deliver' },
@@ -1066,6 +1218,58 @@ async function testRefreshQueuedWhenEventArrivesDuringPoll() {
   assert.equal(kent.groupSync.refreshPending, false);
 }
 
+
+async function testUnchangedPollDoesNotNotify() {
+  const core = fakeCore();
+  const doc = core.getDoc(null);
+  doc.value = { groups: [], in: {}, defaultFolded: false, projects: [], at: 1 };
+  doc.version = 1;
+  const { kent } = loadKent({ execImpl: core.exec });
+  const tasks = [];
+  let notices = 0;
+  const cx = {
+    spawn(fn) { const task = fn(cx); tasks.push(task); return task; },
+    notify() { notices += 1; },
+  };
+  kent.machineStore(null);
+  kent.refreshGroupDocs(cx, { hiddenOk: true });
+  while (tasks.length) await tasks.shift();
+  assert.equal(notices, 1, 'first successful poll notifies once');
+  kent.refreshGroupDocs(cx, { hiddenOk: true });
+  while (tasks.length) await tasks.shift();
+  assert.equal(notices, 1, 'an unchanged poll does not repaint');
+  doc.value = { groups: [{ id: 'g', name: 'Changed', folded: false }], in: { g: [] }, defaultFolded: false, projects: [], at: 2 };
+  doc.version = 2;
+  kent.refreshGroupDocs(cx, { hiddenOk: true });
+  while (tasks.length) await tasks.shift();
+  assert.equal(notices, 2, 'a changed poll repaints');
+}
+
+async function testIdleGroupDocEventBackoff() {
+  let calls = 0;
+  const exec = async () => {
+    calls += 1;
+    return { code: 0, stdout: '', stderr: '' };
+  };
+  const { kent } = loadKent({ execImpl: exec });
+  kent.groupSync.generation = 7;
+  kent.groupSync.eventsUnsupported = false;
+  const sleeps = [];
+  let task;
+  const cx = {
+    spawn(fn) { task = fn(cx); return task; },
+    notify() {},
+    async sleep(ms) {
+      sleeps.push(ms);
+      if (sleeps.length >= 3) kent.groupSync.generation += 1;
+    },
+  };
+  kent.startGroupDocEvents(cx, 7);
+  await task;
+  assert.equal(calls, 3);
+  assert.deepEqual(sleeps, [1000, 1000, 1000]);
+}
+
 async function testWaitGroupDocEventStopsProducer() {
   if (process.platform === 'win32') return;
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kent-hc-'));
@@ -1118,12 +1322,19 @@ async function testWaitGroupDocEventStopsProducer() {
   await testMachineIsolation();
   testSyncWorkerAdoption();
   testFilterAndParkedStore();
+  testGroupExportImportShapes();
+  await testImportReplaysThroughQueue();
+  testSwitcherScoring();
+  testBlockedAgentCommands();
+  testNeedsYouBadgeSync();
   testAgentAndParkedMachines();
   await testParkedFollowsMachineDocument();
   await testParkedMigratesFromLocalDrawer();
   await testParkedMigrationKeepsNewest();
   await testParkedCacheDoesNotRemigrate();
   testParseGroupDocEvents();
+  await testUnchangedPollDoesNotNotify();
+  await testIdleGroupDocEventBackoff();
   await testWaitGroupDocEventStopsProducer();
   await testRefreshQueuedWhenEventArrivesDuringPoll();
   await testFoldRenameDeleteIntents();

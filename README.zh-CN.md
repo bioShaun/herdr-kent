@@ -13,14 +13,16 @@ Kent 是一个适合同时打开很多 spaces 的 Herdr layout。它保留 Herdr
 - 分组标题可以折叠/展开，显示成员数量；折叠后仍能看出组里在发生什么：working 显示转圈和数量，blocked 显示红色 `!n`，done 显示安静的 `●n`。展开的分组保持安静，组内每一行会说明同样的状态。
 - `Spaces` 旁边的红色 `!n` 是整个窗口的 needs-you 计数：所有机器、所有分组里处于 blocked 的 agents。点一下会跳到第一个。它直接用 Herdr 的状态，所以“看一眼后 done 变成 idle”的语义在这里也一致。
 - `Spaces` 下方的搜索按钮（或命令面板的 **Filter spaces**）可以按 space 名称、机器、git 仓库、分支或文件夹过滤。组名命中时显示整组；计数显示 `命中/总数`；`↑`/`↓` 移动高亮，`Enter` 打开，`Esc` 清空并关闭。过滤只改变画出来的列表，不会改变 Herdr 的真实 space 顺序。
+- 命令面板的 **Go to space…** 会打开跨机器 fuzzy 跳转， folded 组里的行也包括在内。可按名称、repo、分支、机器、分组和文件夹匹配，次级文本显示分组/机器；最近选择过的 20 个会排在空查询前面，已经不存在的 id 会跳过。
 - space 行使用带主题感知对比边缘的 program icon chip，并显示名称、git 仓库/分支信息和 agent 状态；内置 SVG icon 会按可见矢量边界适配，因此竖向或横向图形都能保持自己的方向，不再被拉成方形。名称显示不全时（以及窄栏编号模式下），悬停可以看到完整名称。
 - 名称优先：放得下就保持完整，让 git 尾巴让位；尾巴只剩几个字母时直接不显示。长名称从中间省略，保留更有辨识度的结尾。
-- Agents 列表通过内置的 `kent-agents` mod 使用同一套 icon chip 和名称 tooltip；长名会从中间省略，同一台机器上读起来相同的条目会保留能区分的详情。可以按优先级、按 space 或按机器排序。子 agent 和分组的折叠状态会跨重启保留。点击一条 agent 时，Spaces 列表会把对应机器滚进视口。
+- Agents 列表通过内置的 `kent-agents` mod 使用同一套 icon chip 和名称 tooltip；长名会从中间省略，同一台机器上读起来相同的条目会保留能区分的详情。可以按优先级、按 space 或按机器排序。子 agent 和分组的折叠状态会跨重启保留。点击一条 agent 时，Spaces 列表会把对应机器滚进视口。blocked/done 行会保留一个小眼睛按钮，不切换 space 就能预览；**Next blocked agent** / **Previous blocked agent** 只在 blocked agents 中循环。macOS 上 blocked 数量也会同步到 Dock 徽标和窗口标题，归零时两者都会清除。
 - 一台机器即使当前没有打开的 space，只要上面还有 agent，或 Parked 里还记着文件夹，就会出现在 Spaces 里。Herdr 的临时（`--temp`）沙箱机器仍然隐藏。没有打开的 space 时，列表会写明这台上还有几个 agent：点它可以打开其中一个，或用机头上的 `+` 新建 space。
 - 某台机器的标题滚出列表后，它的名字会留在 `Spaces` 旁边，滚回去即消失；点一下可以回到该机器的标题。
 - 两个列表的滚动条只在鼠标停留或滚动时出现。
 - 可以直接在分组里新建 space，也可以通过右键菜单放入分组，或直接拖到分组标题上。从顶部按钮或分组 `+` 新建时，如果当前 space 就在同一组，新 space 会落在它下面，而不是组尾。创建过程中按钮显示转圈，同一目标的重复点击会被忽略；创建失败会弹出提示。
 - 可以在组内排序、在分组之间拖动，也可以移回 `default` 组。
+- **Export groups…** 会把某台机器的分组、按文件夹/名称记录的 open-space 成员、折叠状态和 Parked 抽屉写成本地 JSON 备份。**Import groups…** 会先验证文件并显示 merge/replace 摘要，再通过和手动编辑相同的 CAS 同步操作逐项写入。**Open project template…** 会读取 Herdr home 里的 `kent.projects.json`；文件夹已经打开时会复用现有 space，而不是重复打开。
 - 关闭当前 space 后，Kent 会选中列表里它上面最近的一行，而不是 Herdr 自己挑的下一个。关闭的 space 会在所属机器列表底部留下 **Parked** 抽屉：记住文件夹、名称和原分组；点一行会用该文件夹重新打开 space，点 `×` 可以忘掉。文件夹已经开着时不会重复出现。
 - 机器折叠/重连、git 信息和窄栏编号来自 Herdr 自带的 `spaces` mod。worktree 嵌套在 `default` 组沿用 Herdr 规则；在命名组里由 Kent 自己画树线，只有当 worktree 紧接在其 main checkout 之后时才会嵌套。worktree 行用一条安静的竖线/转角线连接，而不是文字符号，既保留 family 关系，也不把图标挤出这一行。
 - 很窄的侧栏下仍然支持紧凑的编号 rail 模式。编号就是该行在列表里的位置，可选快捷键 `ctrl-1` … `ctrl-9` 按这个编号选择。
@@ -77,6 +79,7 @@ Herdr 把共享 layout 当成普通文件复制，不会自动更新，所以 Ke
 
 - **检查。** `mods/kent-updater` 在启动时、之后每 6 小时读取本仓库 `main` 分支上的 `manifest.json`。有新版本时，`Spaces` 旁边出现紫色的 `↑ 1.2.3` 小标签，同时弹通知，命令面板里也有 **Check for Kent updates**。
 - **安装。** 点 **Update now** 后，它按 manifest 逐个下载文件，校验 SHA-256 和大小，把 mod 文件放进一个临时 Herdr home 里跑 `herdr-app check`，通过后才备份现有文件到 `<herdr-home>/kent-backup-<时间>/`，再写入。任何一步失败都会回滚已写入的文件；`kent-version.json` 最后才写，所以中途中断不会谎称“已经是最新”。
+- **卡住时。** 安装过程中可以点 **Cancel**（或按 `Esc`），它会在下一个检查点停下，已安装版本保持不变。某个阶段长时间没有进展（普通阶段 30 秒，staged mod 检查 75 秒）时，窗口会标记为 stalled 并把按钮还给你，不会无限等待。如果窗口本身卡死，用 `herdr-app do mod.open --name kent-updater` 把它关掉；`herdr-app do kent-updater.install` 和 `herdr-app do kent-updater.cancel` 可以从命令行驱动同一个安装流程。
 - **范围。** 只覆盖 `layouts/kent.json`、`layouts/kent.svg`、`mods/kent` 和 `mods/kent-agents`。`mods/kent-updater` 是引导器，永远不参与更新；`keys.json`、其他 layout 和其他 mod 都不动。你对手改过的这些文件的修改会被覆盖：请把改动留在 clone（`herdr-app do layout.clone '{"name":"kent","as":"my-kent"}'`）或 fork 里。
 - **网络。** 只访问 GitHub：每次检查一次 commit 查询加一个小 manifest，点更新时才下载文件；不会发送任何关于你的信息。下载的每个文件都按 manifest 校验，但 manifest 本身没有签名；只在信任这个仓库时安装。
 - **发版。** 提高 `version` 和 `notes`，运行 `python3 scripts/build-manifest.py --version X.Y.Z --notes "改了什么"`，提交 `manifest.json`。CI 会跑 `python3 scripts/build-manifest.py --check`，manifest 过期就失败。
