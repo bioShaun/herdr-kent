@@ -398,7 +398,7 @@ export default class KentUpdater extends View {
     const icon = this.updated
       ? div().text_size(17).font_bold().text_color(iconTone).child("✓")
       : this.busy || this.checkingNow
-        ? svg("mods/workspace-chrome/spinner.svg").size(16).text_color(iconTone).spin(900)
+        ? svg("mods/workspace-chrome/spinner.svg").id("kent-update-spinner").size(16).text_color(iconTone).spin(900)
         : error
           ? div().text_size(17).font_bold().text_color(iconTone).child("!")
           : div().text_size(18).font_bold().text_color(iconTone).child("↑");

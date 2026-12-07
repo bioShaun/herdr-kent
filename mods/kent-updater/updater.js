@@ -218,12 +218,17 @@ async function stopStagedCore(stageRoot, session, timeout) {
 }
 
 async function checkStagedMods(stageRoot, log, timeout, control) {
-  const session = `kent-update-${Date.now()}-${Math.floor(Math.random() * 1000000)}`;
   const mods = ["kent", "kent-agents"];
+  const sessions = [];
+  let done = 0;
   try {
-    for (const [index, mod] of mods.entries()) {
+    // The two mods are independent read-only checks; run them at once so the
+    // stage gate costs one check's wall time, not two.
+    await Promise.all(mods.map(async (mod) => {
       ensureActive(control);
-      log(`Checking staged mods/${mod}...`, { phase: "stage", current: index, total: mods.length });
+      const session = `kent-update-${Date.now()}-${Math.floor(Math.random() * 1000000)}`;
+      sessions.push(session);
+      log(`Checking staged mods/${mod}...`, { phase: "stage", current: done, total: mods.length });
       const result = await runHerdrCheck(`${stageRoot}/mods/${mod}`, stageRoot, session, timeout).catch((error) => {
         throw new Error(`could not run herdr-app check: ${error?.message ?? error}`);
       });
@@ -232,10 +237,11 @@ async function checkStagedMods(stageRoot, log, timeout, control) {
         const output = `${result.stdout ?? ""}${result.stderr ?? ""}`.trim();
         throw new Error(`staged mods/${mod} failed herdr-app check${output ? `:\n${output}` : ""}`);
       }
-      log(`Staged mods/${mod} passed.`, { phase: "stage", current: index + 1, total: mods.length });
-    }
+      done += 1;
+      log(`Staged mods/${mod} passed.`, { phase: "stage", current: done, total: mods.length });
+    }));
   } finally {
-    await stopStagedCore(stageRoot, session, timeout);
+    for (const session of sessions) await stopStagedCore(stageRoot, session, timeout);
   }
 }
 
@@ -300,16 +306,19 @@ export async function installUpdate(remote, log = () => {}, timeout = null, cont
     ...(manifest.deleted ?? []),
     ...(Array.isArray(local.manifest.files) ? local.manifest.files.map((entry) => entry.path) : []),
   ]);
-  for (const path of union) {
-    ensureActive(control);
-    if (!managedPath(path)) continue;
-    const old = await withTimeout(
-      readTextFile(homePath(path)).catch(() => null),
-      timeout, REQUEST_TIMEOUT_MS, `Reading ${path} did not finish in 15s.`,
-    );
-    oldFiles.set(path, old);
-  }
-  ensureActive(control);
+  // The old bytes are only needed for backup and CAS at write time, so read
+  // them beside the download instead of holding up the first byte.
+  const prepOld = (async () => {
+    for (const path of union) {
+      ensureActive(control);
+      if (!managedPath(path)) continue;
+      const old = await withTimeout(
+        readTextFile(homePath(path)).catch(() => null),
+        timeout, REQUEST_TIMEOUT_MS, `Reading ${path} did not finish in 15s.`,
+      );
+      oldFiles.set(path, old);
+    }
+  })();
 
   const totalFiles = manifest.files.length;
   // Progress is weighted by bytes, not files: main.js is a hundred times the
@@ -334,7 +343,7 @@ export async function installUpdate(remote, log = () => {}, timeout = null, cont
     log(`Downloaded ${entry.path} (${filesDone}/${totalFiles}).`, { phase: "download", current: bytesDone, total: totalBytes, file: filesDone, files: totalFiles });
   };
   const queue = [...manifest.files];
-  await Promise.all(Array.from({ length: Math.min(4, queue.length) }, async () => {
+  const downloading = Promise.all(Array.from({ length: Math.min(4, queue.length) }, async () => {
     while (queue.length) {
       ensureActive(control);
       const entry = queue.shift();
@@ -342,6 +351,7 @@ export async function installUpdate(remote, log = () => {}, timeout = null, cont
       await downloadOne(entry);
     }
   }));
+  await Promise.all([prepOld, downloading]);
   ensureActive(control);
   log(`Verified ${nextFiles.size} files.`, { phase: "verify", current: totalFiles, total: totalFiles });
 
