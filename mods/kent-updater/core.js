@@ -7,6 +7,9 @@
 // updater that has to repair it.
 const MANAGED_LAYOUT = /^layouts\/kent\.(json|svg)$/;
 const MANAGED_MOD = /^mods\/kent(-agents)?\/[A-Za-z0-9][A-Za-z0-9._-]*$/;
+// The bootstrap's own files travel in manifest.bootstrap and are installed
+// last, and only by an updater that already knows how to replace itself.
+const BOOTSTRAP_MOD = /^mods\/kent-updater\/[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
 // Manifests and installed files are hashed as UTF-8 with LF line endings, so a
 // Windows checkout with autocrlf still matches the bytes on GitHub.
@@ -14,11 +17,18 @@ export function canonicalText(text) {
   return String(text ?? "").replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
 }
 
-export function managedPath(path) {
+function safeRelative(path) {
   if (typeof path !== "string" || !path || path.length > 200) return false;
   if (path.startsWith("/") || path.includes("\\") || path.includes("\0")) return false;
-  if (path.split("/").some((part) => part === ".." || part === "." || part === "")) return false;
-  return MANAGED_LAYOUT.test(path) || MANAGED_MOD.test(path);
+  return !path.split("/").some((part) => part === ".." || part === "." || part === "");
+}
+
+export function managedPath(path) {
+  return safeRelative(path) && (MANAGED_LAYOUT.test(path) || MANAGED_MOD.test(path));
+}
+
+export function bootstrapPath(path) {
+  return safeRelative(path) && BOOTSTRAP_MOD.test(path);
 }
 
 // A version is major.minor.patch with an optional -pre-release and +build.
@@ -74,6 +84,41 @@ function compareVersions(a, b) {
 }
 // --- end shared version helpers ---
 export { compareVersions };
+
+// The optional self-update section. An absent section is not a problem: it
+// only means this release leaves the installed bootstrap alone.
+export function validateBootstrap(manifest) {
+  const section = manifest?.bootstrap;
+  if (section == null) return [];
+  if (typeof section !== "object" || Array.isArray(section)) return ["bootstrap is not an object"];
+  const problems = [];
+  if (!validVersion(section.version)) problems.push(`bootstrap.version is not semver: ${JSON.stringify(section.version)}`);
+  if (!Array.isArray(section.files) || section.files.length === 0) {
+    problems.push("bootstrap.files must be a non-empty array");
+    return problems;
+  }
+  const files = new Set();
+  for (const [i, entry] of section.files.entries()) {
+    if (!entry || typeof entry !== "object") {
+      problems.push(`bootstrap.files[${i}] is not an object`);
+      continue;
+    }
+    if (!bootstrapPath(entry.path)) {
+      problems.push(`bootstrap.files[${i}].path is not a Kent bootstrap file: ${JSON.stringify(entry.path)}`);
+    } else if (files.has(entry.path)) {
+      problems.push(`bootstrap.files[${i}].path is duplicated: ${entry.path}`);
+    } else {
+      files.add(entry.path);
+    }
+    if (typeof entry.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(entry.sha256)) {
+      problems.push(`bootstrap.files[${i}].sha256 is not 64 lowercase hex characters`);
+    }
+    if (!Number.isInteger(entry.size) || entry.size < 0) {
+      problems.push(`bootstrap.files[${i}].size is not a non-negative integer`);
+    }
+  }
+  return problems;
+}
 
 export function validateManifest(manifest) {
   const problems = [];
@@ -132,7 +177,7 @@ export function validateManifest(manifest) {
       }
     }
   }
-  return problems;
+  return problems.concat(validateBootstrap(manifest));
 }
 
 export function utf8Length(text) {

@@ -12,6 +12,14 @@ Run it with pyobjc and Pillow through uv:
     uv run --with pyobjc-framework-Quartz --with pillow python tests/hid-drag.py drag --from-y 263 --to-y 294
     uv run --with pyobjc-framework-Quartz --with pillow python tests/hid-drag.py scan-edge --ys 700,730,745,770,800
     uv run --with pyobjc-framework-Quartz --with pillow python tests/hid-drag.py click --at 251,213
+    uv run --with pyobjc-framework-Quartz --with pillow python tests/hid-drag.py smoke
+
+`smoke` is the render-layer check: it never changes your groups or spaces. It
+reads the sidebar as pixels and fails when the list is blank, when the header
+strip has no text, when the sidebar repaints while nothing happens (the stuck
+spinner class of bug), or when hovering a drawn row changes nothing. `--filter`
+adds opening and closing the filter box, which needs the filter button's place:
+pass --filter-at when the update chips push it sideways.
 
 `scan-edge` is the check for the drag-to-scroll band: for each y it puts the
 list back at the top, presses a row, drags to that y, holds, and reports
@@ -37,11 +45,19 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections import Counter
 
-import Quartz  # pyobjc-framework-Quartz
+try:
+    import Quartz  # pyobjc-framework-Quartz
+except ImportError:  # the pixel reads below only need Pillow
+    Quartz = None
 from PIL import Image, ImageChops
 
 HOME = os.environ.get("HERDR_APP_HOME") or os.path.expanduser("~/.config/herdr-app")
+# How far a pixel has to differ from its band's fill before it counts as drawn.
+INK = 12
+# The header strip is the first child of the sidebar: 31px tall, pl(16) pr(10).
+HEADER = 31
 
 
 def set_home(path):
@@ -129,6 +145,12 @@ class Pointer:
         Quartz.CGEventSetLocation(e, self.at(x, y))
         Quartz.CGEventPost(Quartz.kCGHIDEventTap, e)
 
+    def key(self, code):
+        for down in (True, False):
+            e = Quartz.CGEventCreateKeyboardEvent(None, code, down)
+            Quartz.CGEventPost(Quartz.kCGHIDEventTap, e)
+            time.sleep(0.05)
+
 
 def shot(path):
     subprocess.run(["herdr-app", "shot", path], capture_output=True)
@@ -148,6 +170,35 @@ def moved(before, after):
 def scrolled(changed, box):
     """Rows moved, not just one row lit up: a scroll shifts the whole band."""
     return changed > 2500 and box is not None and box[3] - box[1] > 120
+
+
+def drawn(path, top, bottom, width):
+    """(inked pixels, [(y0, y1), ...]) for the sidebar band, in window pixels.
+
+    A band with nothing but its fill means the rows never drew; the y ranges are
+    the runs of inked lines, which is what a hover has to be aimed at.
+    """
+    crop = Image.open(path).crop((0, int(top), int(width), int(bottom))).convert("RGB")
+    fill = Counter(crop.getdata()).most_common(1)[0][0]
+    pixels = crop.load()
+    inked = 0
+    runs = []
+    start = None
+    for y in range(crop.size[1]):
+        line = 0
+        for x in range(crop.size[0]):
+            r, g, b = pixels[x, y]
+            if abs(r - fill[0]) + abs(g - fill[1]) + abs(b - fill[2]) > INK:
+                line += 1
+        inked += line
+        if line and start is None:
+            start = y
+        elif not line and start is not None:
+            runs.append((start + int(top), y + int(top)))
+            start = None
+    if start is not None:
+        runs.append((start + int(top), crop.size[1] + int(top)))
+    return inked, runs
 
 
 def focus(window_id=None):
@@ -214,7 +265,74 @@ def cmd_scan_edge(p, args):
     print(f"button down: {p.pressed()}")
 
 
+def cmd_smoke(p, args):
+    width = sidebar_width()
+    focus(args.window_id)
+    p.move(1200, 600)  # park the pointer off the sidebar: nothing should be hovered
+    time.sleep(args.settle)
+    base = shot(tempfile.mktemp(suffix=".png"))
+    height = Image.open(base).size[1]
+    failures = []
+
+    def check(name, ok, detail):
+        print(f"{'ok  ' if ok else 'FAIL'} {name}: {detail}")
+        if not ok:
+            failures.append(name)
+
+    inked, rows = drawn(base, HEADER + 4, height - 8, width)
+    check("sidebar", inked > args.min_ink, f"{inked} inked pixels in the list band")
+    head, _ = drawn(base, 0, HEADER, width)
+    check("header", head > 20, f"{head} inked pixels in the header strip")
+    if args.rows:
+        check("rows", len(rows) >= args.rows, f"{len(rows)} drawn lines (wanted {args.rows})")
+    else:
+        print(f"info rows: {len(rows)} drawn lines")
+
+    # A sidebar that repaints while nothing happens is the stuck-spinner class of bug.
+    time.sleep(0.6)
+    again = shot(tempfile.mktemp(suffix=".png"))
+    changed, _ = moved(band(base, 0, height, width), band(again, 0, height, width))
+    check("stable", changed <= args.flicker, f"{changed} pixels changed in {args.settle + 0.6:.1f}s with the pointer parked")
+
+    if rows:
+        y0, y1 = rows[min(args.row, len(rows) - 1)]
+        p.move(width / 2, (y0 + y1) / 2)
+        time.sleep(0.4)
+        hovered = shot(tempfile.mktemp(suffix=".png"))
+        lit, _ = moved(band(base, y0, y1, width), band(hovered, y0, y1, width))
+        check("hover", lit > 20, f"{lit} pixels changed in the line at {y0}..{y1} under the pointer")
+        p.move(1200, 600)
+        time.sleep(0.4)
+        away = shot(tempfile.mktemp(suffix=".png"))
+        left, _ = moved(band(base, 0, height, width), band(away, 0, height, width))
+        check("unhover", left <= args.flicker, f"{left} pixels differ from the first shot once the pointer leaves")
+    else:
+        print("info hover: no drawn line to hover")
+
+    if args.filter:
+        at = args.filter_at or f"{width - 79:.0f},16"
+        x, y = (float(v) for v in at.split(","))
+        p.move(x, y)
+        p.down(x, y)
+        p.up(x, y)
+        time.sleep(0.6)
+        opened = shot(tempfile.mktemp(suffix=".png"))
+        grew, _ = moved(band(base, 0, HEADER + 40, width), band(opened, 0, HEADER + 40, width))
+        check("filter-open", grew > 40, f"{grew} pixels changed around the header after clicking {at}")
+        p.key(53)  # escape
+        time.sleep(0.6)
+        closed = shot(tempfile.mktemp(suffix=".png"))
+        back, _ = moved(band(base, 0, HEADER + 40, width), band(closed, 0, HEADER + 40, width))
+        check("filter-close", back <= args.flicker, f"{back} pixels differ from the first shot after escape")
+
+    if failures:
+        sys.exit("smoke failed: " + ", ".join(failures))
+    print("smoke passed")
+
+
 def main():
+    if Quartz is None:
+        sys.exit("pyobjc is missing: run this through uv (see the module docstring)")
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--home", help="Herdr home for sidebar width and herdr-app shot; defaults to HERDR_APP_HOME or ~/.config/herdr-app")
     ap.add_argument("--window-id", type=int, help="CGWindowNumber to drive; needed when several Herdr windows are visible")
@@ -243,6 +361,16 @@ def main():
     c = sub.add_parser("click", help="a real click at a window position")
     c.add_argument("--at", default="100,150", help="x,y in window pixels")
     c.set_defaults(run=cmd_click)
+
+    m = sub.add_parser("smoke", help="is the sidebar drawing, and does it react?")
+    m.add_argument("--settle", type=float, default=1.0, help="seconds to wait after parking the pointer")
+    m.add_argument("--min-ink", type=int, default=300, help="inked pixels the list band needs to count as drawn")
+    m.add_argument("--flicker", type=int, default=400, help="pixels that may change while nothing happens")
+    m.add_argument("--rows", type=int, default=0, help="fail when fewer drawn lines than this; 0 = only report")
+    m.add_argument("--row", type=int, default=1, help="which drawn line to hover")
+    m.add_argument("--filter", action="store_true", help="also open and close the filter box")
+    m.add_argument("--filter-at", help="x,y of the filter button; defaults to the place with no update chips")
+    m.set_defaults(run=cmd_smoke)
 
     args = ap.parse_args()
     set_home(args.home)

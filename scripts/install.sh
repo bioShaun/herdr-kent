@@ -51,6 +51,7 @@ for mod in kent kent-agents; do
 done
 put mods/kent-agents/eye.svg mods/kent-agents/eye.svg
 put mods/kent/update-check.js mods/kent/update-check.js
+put mods/kent/strings.js mods/kent/strings.js
 for file in main.js mod.json core.js updater.js; do
   put "mods/kent-updater/$file" "mods/kent-updater/$file"
 done

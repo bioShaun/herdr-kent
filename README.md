@@ -26,6 +26,11 @@ Kent is a Herdr layout for people who keep many spaces open. It keeps Herdr's pr
 - Close the active space and Kent selects the visible row just above it, rather than whatever Herdr picks next. Closed spaces leave a **Parked** drawer at the bottom of their machine: folder, name, and old group are remembered; click a row to reopen the folder as a new space, or `×` to forget it. A folder that is already open is not shown again.
 - Machine folding/reconnection, git details and the narrow numbered rail come from Herdr's `spaces` mod. Worktree nesting is Herdr's in `default`; inside a named group Kent draws the tree, and a worktree nests only while it sits directly under its main checkout there. Worktree rows are joined by a quiet vertical/corner line instead of a text glyph, so the family reads at a glance without pushing the icon out of the row.
 - The compact narrow-sidebar rail still works when the sidebar is very small. Its numbers are each row's place in the list as drawn, and the optional `ctrl-1` … `ctrl-9` keys select by them.
+- Destructive changes can be taken back for a few seconds: deleting a group, forgetting a Parked folder, and replacing this machine's groups each leave an inline offer with **Undo** and **Dismiss**. `ctrl-z` takes it back too, the offer expires after 8 seconds, and the undo replays through the same synchronized operations as the change itself.
+- The first time a machine has several spaces and no groups at all, the sidebar shows a short card explaining how to group them, with a button that opens the group prompt. It retires for good as soon as any group exists or you dismiss it, so deleting the last group later does not bring it back.
+- The layout's options add **Show repo and branch**, **Show group counts** and **Show agents on empty machines** beside the existing density and Parked switches, so a busy sidebar can be trimmed without editing the layout.
+- The list can be walked from the keyboard. **Walk the spaces list with the keyboard** (or `ctrl-shift-l`) puts a cursor on the active row; `↑`/`↓` move it, `Enter` opens or folds what it is on, `←`/`→` fold and unfold (and `←` on a row steps up to its group), `shift-↑`/`↓` move the row or group under the cursor, and `Esc` takes the cursor off. The cursor follows the thing rather than an index, so a fold or a reorder does not lose it.
+- Every word the sidebar shows comes from one table in English and Chinese. **Switch Kent's language (English / 中文)** in the palette toggles it, the choice is shared across windows, and a key missing from a translation falls back to English rather than showing a raw key.
 
 ## Install
 
@@ -51,7 +56,7 @@ The same files by hand (a custom `HERDR_APP_HOME` replaces `~/.config/herdr-app`
 ```sh
 cp layouts/kent.json layouts/kent.svg ~/.config/herdr-app/layouts/
 mkdir -p ~/.config/herdr-app/mods/kent ~/.config/herdr-app/mods/kent-agents ~/.config/herdr-app/mods/kent-updater
-cp mods/kent/main.js mods/kent/mod.json mods/kent/icon-chip.js mods/kent/icon-metrics.js mods/kent/update-check.js ~/.config/herdr-app/mods/kent/
+cp mods/kent/main.js mods/kent/mod.json mods/kent/icon-chip.js mods/kent/icon-metrics.js mods/kent/update-check.js mods/kent/strings.js ~/.config/herdr-app/mods/kent/
 cp mods/kent-agents/main.js mods/kent-agents/mod.json mods/kent-agents/icon-chip.js mods/kent-agents/icon-metrics.js ~/.config/herdr-app/mods/kent-agents/
 cp mods/kent-updater/main.js mods/kent-updater/mod.json mods/kent-updater/core.js mods/kent-updater/updater.js ~/.config/herdr-app/mods/kent-updater/
 cp manifest.json ~/.config/herdr-app/kent-version.json
@@ -80,7 +85,8 @@ Herdr installs a shared layout as a plain copy, so Kent carries a small updater 
 - **Check.** `mods/kent-updater` reads `manifest.json` on this repository's `main` branch at start and every six hours. A new version shows as a violet `↑ 1.2.3` chip beside `Spaces`, a toast, and the palette entry **Check for Kent updates**.
 - **Install.** **Update now** downloads every file the manifest names, checks its SHA-256 and size, stages the mod files in a throwaway Herdr home, runs `herdr-app check` on both staged mods, backs up the installed files to `<herdr-home>/kent-backup-<time>/`, and only then writes. A failed step rolls the written files back; `kent-version.json` is written last, so an interrupted update keeps asking to be retried instead of claiming it is current.
 - **Stuck updates.** While an install runs, **Cancel** (or `Esc`) stops it at the next checkpoint and leaves the installed version unchanged. If a phase stops reporting (30s; 75s for a staged mod check), the window marks the update stalled and gives the buttons back instead of waiting forever. If the window itself is wedged, `herdr-app do mod.open --name kent-updater` toggles it closed; `herdr-app do kent-updater.install` and `herdr-app do kent-updater.cancel` drive the same install from the CLI.
-- **Scope.** It overwrites `layouts/kent.json`, `layouts/kent.svg`, `mods/kent` and `mods/kent-agents`. `mods/kent-updater` is the bootstrap and is never updated; `keys.json`, other layouts and other mods are untouched. Your edits to the managed files are overwritten: keep them in a clone (`herdr-app do layout.clone '{"name":"kent","as":"my-kent"}'`) or a fork.
+- **Scope.** It overwrites `layouts/kent.json`, `layouts/kent.svg`, `mods/kent` and `mods/kent-agents`. `mods/kent-updater` is the bootstrap and is never in that list, so a broken Kent release cannot break the updater that has to repair it; `keys.json`, other layouts and other mods are untouched. Your edits to the managed files are overwritten: keep them in a clone (`herdr-app do layout.clone '{"name":"kent","as":"my-kent"}'`) or a fork.
+- **The updater itself.** The updater's own files travel in the manifest's `bootstrap` section and are installed only by an updater that already knows how to replace itself. They are verified, staged (the staged `kent-updater` check runs too), backed up and written last, and the installed version marker records which bootstrap it carries. An updater that predates that section cannot install it: the sidebar then shows a `↻ updater` chip, and clicking it gives the one manual reinstall command to copy, with **Don't show again** for that version.
 - **Network.** Only GitHub is contacted: one commit lookup and one small manifest at each check, then the changed files when you press Update. Nothing about you is sent. Every downloaded file is verified against the manifest, but the manifest itself is not signed; install only if you trust this repository.
 - **Releasing.** Raise `version` and `notes`, then run `python3 scripts/build-manifest.py --version X.Y.Z --notes "what changed"` and commit `manifest.json`. CI runs `python3 scripts/build-manifest.py --check` and fails when the manifest is stale.
 
@@ -112,12 +118,13 @@ Herdr installs a shared layout as a plain copy, so Kent carries a small updater 
     "ctrl-8": "kent.select8",
     "ctrl-9": "kent.select9",
     "ctrl-shift-pagedown": "kent.next",
-    "ctrl-shift-pageup": "kent.prev"
+    "ctrl-shift-pageup": "kent.prev",
+    "ctrl-shift-l": "kent.focus-list"
   }
 }
 ```
 
-`alt-up` / `alt-down` keep Herdr's agent previous/next, and `alt-1` … `alt-9` use Herdr 0.1.18's `agent.select` to jump to the Nth agent in the list as Kent draws it. Space movement stays on `ctrl-shift-pageup` / `ctrl-shift-pagedown` (`kent.prev` / `kent.next`), which follow the order Kent draws, skip rows hidden inside folded groups, and follow an active filter. `ctrl-1` … `ctrl-9` select the Nth space row as the sidebar shows it, the number the narrow rail prints; they are not used for agents. Herdr's own `ctrl-N` goes by its internal space order, which parts ways with the list once groups and worktree nesting reorder rows; the `layout:kent` section wins over `global` while Kent is shown. Already merged an older `layout:kent` section? Restore `alt-up` / `alt-down` to `agent.prev` / `agent.next`, add the `alt-N` lines, and keep the nine `ctrl-N` space bindings.
+`alt-up` / `alt-down` keep Herdr's agent previous/next, and `alt-1` … `alt-9` use Herdr 0.1.18's `agent.select` to jump to the Nth agent in the list as Kent draws it. Space movement stays on `ctrl-shift-pageup` / `ctrl-shift-pagedown` (`kent.prev` / `kent.next`), which follow the order Kent draws, skip rows hidden inside folded groups, and follow an active filter. `ctrl-1` … `ctrl-9` select the Nth space row as the sidebar shows it, the number the narrow rail prints; they are not used for agents. `ctrl-shift-l` puts the keyboard cursor into the list (see below). Herdr's own `ctrl-N` goes by its internal space order, which parts ways with the list once groups and worktree nesting reorder rows; the `layout:kent` section wins over `global` while Kent is shown. Already merged an older `layout:kent` section? Restore `alt-up` / `alt-down` to `agent.prev` / `agent.next`, add the `alt-N` lines, and keep the nine `ctrl-N` space bindings.
 
 ## Using groups
 
@@ -133,6 +140,8 @@ Herdr installs a shared layout as a plain copy, so Kent carries a small updater 
 - Right-click a named group header to create a space in it, rename, reorder, fold/unfold, or delete it. Deleting a group never closes its spaces.
 - Use the search button, **Filter spaces** in the palette, or the `kent.filter` command to filter. `↑`/`↓` move the filter highlight; `Enter` opens the highlighted space; `Esc` clears the query and closes the filter. Number keys and `ctrl-shift-pageup` / `ctrl-shift-pagedown` follow the filtered space list too.
 - Close a space and it moves to that machine's **Parked** section. Click a Parked row to reopen its folder in the group it came from (or `default` if that group is gone). The `×` on the row forgets it; Parked travels with the machine's document, so another client on the same machine sees the same drawer.
+- Deleting a group, forgetting a Parked folder and replacing this machine's groups each leave an **Undo** offer under the header for 8 seconds; `ctrl-z` takes it back as well. Anything else you do in that window replaces the offer, and the undo goes through the same synchronized operations as the original change.
+- Press `ctrl-shift-l` (or run **Walk the spaces list with the keyboard**) and the keyboard cursor lands on the active row. `↑`/`↓` walk the list as drawn — machine headers, group headers, rows, Parked and the agents-on-this-machine line all count — `Enter` opens a space, folds a header, reopens a Parked folder or focuses an agent, `←`/`→` fold and unfold (on a row, `←` moves up to its group header), `shift-↑`/`↓` move the row or group under the cursor past its neighbour, and `Esc` takes the cursor off. A row never changes group this way; that is what the menu and dragging are for.
 
 On git checkouts, the space menu also includes Herdr's worktree actions: `New worktree`, `Open worktree`, and, for linked checkouts, `Remove worktree`.
 
@@ -157,7 +166,7 @@ Kent does not hardcode a light or dark theme. It follows `settings.json`, the sy
 
 ## Development
 
-The Spaces mod is in `mods/kent/main.js`; the Agents variant is in `mods/kent-agents/main.js`; the layout tree is `layouts/kent.json`.
+The Spaces mod is in `mods/kent/main.js`; the Agents variant is in `mods/kent-agents/main.js`; the layout tree is `layouts/kent.json`. Every word the sidebar shows lives in `mods/kent/strings.js`, in an English and a Chinese table; add a key to both.
 
 Validate the mod from the repository root:
 
@@ -171,6 +180,12 @@ Run the group synchronization unit harness, optionally with an isolated real-cor
 ```sh
 node scripts/test-group-sync.js
 node scripts/test-group-sync.js --core
+```
+
+Run the updater's harness, which covers the manifest checks, staging, rollback and the bootstrap self-update (it also runs a real staged `herdr-app check` when the binary is on PATH):
+
+```sh
+node scripts/test-update.js
 ```
 
 Measure the large-list row-construction baseline before considering virtualization:
@@ -189,7 +204,13 @@ uv run --with pyobjc-framework-Quartz --with pillow python tests/hid-drag.py sca
 
 It moves your real cursor and presses the real button; coordinates and options are in the script's header. It uses `HERDR_APP_HOME` (or `--home`) for the home, and refuses to guess when more than one Herdr window is visible: pass `--window-id`, or close all but one. A chosen window must be brought to the front first.
 
-Both mods keep their own copy of `icon-chip.js` and `icon-metrics.js`. After editing either copy, verify the pairs still match (and both mods still load) with the following command. Its `herdr-app check` runs use a temporary isolated app home/core session and check a copy of each mod, so they neither disturb the running default Herdr core nor generate editor files in the repository:
+`smoke` is the render-layer check, and it never changes your groups or spaces. It reads the sidebar as pixels and fails when the list is blank, when the header strip has no text, when the sidebar repaints while nothing happens (the stuck spinner class of bug), or when hovering a drawn row changes nothing. `--filter` adds opening and closing the filter box, which needs the filter button's place: pass `--filter-at` when the update chips push it sideways.
+
+```sh
+uv run --with pyobjc-framework-Quartz --with pillow python tests/hid-drag.py smoke
+```
+
+Both mods keep their own copy of `icon-chip.js` and `icon-metrics.js`. After editing either copy, verify the pairs still match (and both mods still load) with the following command. It also checks that `mods/kent/strings.js` has the same keys in both language tables and that the updater's shared version helpers have not drifted between `core.js` and `update-check.js`. Its `herdr-app check` runs use a temporary isolated app home/core session and check a copy of each mod, so they neither disturb the running default Herdr core nor generate editor files in the repository:
 
 ```sh
 python3 scripts/check.py

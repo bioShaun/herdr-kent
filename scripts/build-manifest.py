@@ -23,8 +23,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = ROOT / "manifest.json"
 
-# The bootstrap mod is deliberately absent: an update must never overwrite the
-# updater that performs it.
+# The bootstrap mod is deliberately absent from `files`: an update must never
+# overwrite the updater that performs it. Its own files travel in `bootstrap`
+# instead, which an updater that knows about self-update installs last, and
+# which an older installed updater simply ignores.
 MANAGED = [
     "layouts/kent.json",
     "layouts/kent.svg",
@@ -33,11 +35,18 @@ MANAGED = [
     "mods/kent/icon-chip.js",
     "mods/kent/icon-metrics.js",
     "mods/kent/update-check.js",
+    "mods/kent/strings.js",
     "mods/kent-agents/main.js",
     "mods/kent-agents/mod.json",
     "mods/kent-agents/eye.svg",
     "mods/kent-agents/icon-chip.js",
     "mods/kent-agents/icon-metrics.js",
+]
+BOOTSTRAP = [
+    "mods/kent-updater/main.js",
+    "mods/kent-updater/mod.json",
+    "mods/kent-updater/core.js",
+    "mods/kent-updater/updater.js",
 ]
 EXCLUDED_PREFIXES = ("mods/kent-updater/",)
 
@@ -53,6 +62,13 @@ def file_entry(path: str) -> dict:
         "sha256": hashlib.sha256(data).hexdigest(),
         "size": len(data),
     }
+
+
+def bootstrap_section(version: str) -> dict:
+    missing = [path for path in BOOTSTRAP if not (ROOT / path).is_file()]
+    if missing:
+        raise SystemExit("build-manifest: missing bootstrap files:\n  " + "\n  ".join(missing))
+    return {"version": version, "files": [file_entry(path) for path in sorted(BOOTSTRAP)]}
 
 
 def managed_path(path: str) -> bool:
@@ -89,14 +105,16 @@ def build(args, existing: dict) -> dict:
         if isinstance(entry, dict) and isinstance(entry.get("path"), str)
     }
     deleted = sorted(path for path in old_paths - set(MANAGED) if managed_path(path))
+    version = args.version if args.version is not None else existing.get("version", "0.0.0")
 
     return {
-        "version": args.version if args.version is not None else existing.get("version", "0.0.0"),
+        "version": version,
         "channel": args.channel if args.channel is not None else existing.get("channel", "stable"),
         "minHerdr": args.min_herdr if args.min_herdr is not None else existing.get("minHerdr", "0.1.18"),
         "notes": args.notes if args.notes is not None else existing.get("notes", ""),
         "files": entries,
         "deleted": deleted,
+        "bootstrap": bootstrap_section(version),
     }
 
 
@@ -134,6 +152,9 @@ def main() -> int:
             problems.append("files/hashes are stale; run python3 scripts/build-manifest.py")
         if existing.get("deleted", []) != wanted_deleted:
             problems.append("deleted is stale; run python3 scripts/build-manifest.py")
+        wanted_bootstrap = bootstrap_section(existing.get("version", "0.0.0"))
+        if existing.get("bootstrap") != wanted_bootstrap:
+            problems.append("bootstrap is stale; run python3 scripts/build-manifest.py")
         if problems:
             for problem in problems:
                 print(f"build-manifest: {problem}", file=sys.stderr)

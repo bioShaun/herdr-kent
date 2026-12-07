@@ -58,16 +58,19 @@ function compareVersions(a, b) {
 }
 // --- end shared version helpers ---
 
-async function localVersion() {
+async function localManifest() {
   const raw = await readTextFile(`${appHome()}/kent-version.json`).catch(() => null);
-  if (!raw) return "0.0.0";
+  if (!raw) return null;
   try {
     const manifest = JSON.parse(raw);
-    return typeof manifest?.version === "string" ? manifest.version : "0.0.0";
+    return manifest && typeof manifest === "object" ? manifest : null;
   } catch {
-    return "0.0.0";
+    return null;
   }
 }
+
+const semver = (value) => typeof value === "string"
+  && /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(value);
 
 const REQUEST_TIMEOUT_MS = 15000;
 
@@ -135,7 +138,8 @@ function appVersion() {
 }
 
 export async function checkKentUpdate(timeout = null) {
-  const current = await localVersion();
+  const local = await localManifest();
+  const current = typeof local?.version === "string" ? local.version : "0.0.0";
   let remote;
   try {
     remote = await remoteManifest(timeout);
@@ -149,6 +153,11 @@ export async function checkKentUpdate(timeout = null) {
   const minHerdr = typeof remote.minHerdr === "string" ? remote.minHerdr : null;
   const thisApp = appVersion();
   const compatible = !minHerdr || !thisApp || compareVersions(thisApp, minHerdr) >= 0;
+  // The updater cannot replace itself through an older copy of itself, so a
+  // bootstrap newer than the installed one has to be reinstalled by hand, once.
+  const bootstrapLatest = semver(remote.bootstrap?.version) ? remote.bootstrap.version : null;
+  const bootstrapCurrent = semver(local?.bootstrap?.version) ? local.bootstrap.version : "0.0.0";
+  const bootstrapStale = Boolean(bootstrapLatest) && compareVersions(bootstrapLatest, bootstrapCurrent) > 0;
   const info = {
     status: newer ? (compatible ? "available" : "unsupported") : "current",
     version: latest,
@@ -156,6 +165,8 @@ export async function checkKentUpdate(timeout = null) {
     notes: String(remote.notes ?? ""),
     minHerdr,
     appVersion: thisApp,
+    bootstrapVersion: bootstrapLatest,
+    bootstrapStale,
     checkedAt: Date.now(),
   };
   setShared("kent.update", info);

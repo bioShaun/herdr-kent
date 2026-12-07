@@ -35,6 +35,21 @@
       "kind": "switch",
       "label": "Show Parked",
       "default": true
+    },
+    "git_tail": {
+      "kind": "switch",
+      "label": "Show repo and branch",
+      "default": true
+    },
+    "group_counts": {
+      "kind": "switch",
+      "label": "Show group counts",
+      "default": true
+    },
+    "agents_here": {
+      "kind": "switch",
+      "label": "Show agents on empty machines",
+      "default": true
     }
   },
   "preview": "layouts/kent.svg",

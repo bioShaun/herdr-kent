@@ -5,6 +5,8 @@
     { "title": "New space group", "command": "kent.new-group", "words": "spaces folders organize labels" },
     { "title": "Group active space", "command": "kent.menu", "words": "spaces folders organize labels assign" },
     { "title": "Filter spaces", "command": "kent.filter", "words": "spaces find search filter" },
+    { "title": "Walk the spaces list with the keyboard", "command": "kent.focus-list", "words": "spaces keyboard arrows navigate focus list" },
+    { "title": "Switch Kent's language (English / 中文)", "command": "kent.lang", "words": "language 中文 english 语言 切换" },
     { "title": "Go to space…", "command": "kent.switcher", "words": "spaces fuzzy jump go switch search" },
     { "title": "Export groups…", "command": "kent.export-groups", "words": "spaces groups export backup json" },
     { "title": "Import groups…", "command": "kent.import-groups", "words": "spaces groups import restore json" },

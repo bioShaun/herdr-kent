@@ -437,6 +437,10 @@ export default class KentUpdater extends View {
       .child(heroTitle)
       .when(Boolean(versionRow), (el) => el.child(versionRow))
       .child(div().text_size(11.5).text_color(t.dim).max_w(500).child(subtitle))
+      .when(available && Boolean(info.bootstrapUpdate), (el) => el.child(
+        div().text_size(10.5).text_color(t.muted).max_w(500)
+          .child("This release also replaces the updater itself, so later updates install without a reinstall."),
+      ))
       .when(this.updated && Boolean(this.backupDir), (el) => el.child(
         div().text_size(10).text_color(t.dim).max_w(500).truncate()
           .tooltip(String(this.backupDir))

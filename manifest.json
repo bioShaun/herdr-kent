@@ -6,8 +6,8 @@
   "files": [
     {
       "path": "layouts/kent.json",
-      "sha256": "0c8fb14651704c7710add9af4c2f5c06b6578045c2314cc5595939a76825503f",
-      "size": 4909
+      "sha256": "1ec0fcc32d86843cd22c344cddb22cd4e6690b96d00340f7c672b3fc199e1d48",
+      "size": 5252
     },
     {
       "path": "layouts/kent.svg",
@@ -51,19 +51,49 @@
     },
     {
       "path": "mods/kent/main.js",
-      "sha256": "90011a67f055597338e1250efad40ab7cc4e45d000ca29e4cb8438c895522d1e",
-      "size": 178830
+      "sha256": "ba4f5110e0662d6740155c347aa2b554fad02b8391483434620b25c0d2bdd93d",
+      "size": 196821
     },
     {
       "path": "mods/kent/mod.json",
-      "sha256": "78b17944ceb75f2719d51d9b828da24e32587f23f1c22715ef29975be73f7fc6",
-      "size": 1315
+      "sha256": "fd61d4e056010d1f3962ab3e99df35f3992df8003938a14d0bfdca853ee25c51",
+      "size": 1595
+    },
+    {
+      "path": "mods/kent/strings.js",
+      "sha256": "9ac9525b144f508d106e53efe92fec34da2ccacb3d811366f0275068754eacef",
+      "size": 9537
     },
     {
       "path": "mods/kent/update-check.js",
-      "sha256": "fe94c3cd1ed4e58839eb5893b1aae759c715ed4050ef6b8fc29f2fb0b8779b77",
-      "size": 6270
+      "sha256": "bd2b9bb3d64f6bc252d025b3df320e19f39b99d0023e0b01520be555f2562cc5",
+      "size": 6985
     }
   ],
-  "deleted": []
+  "deleted": [],
+  "bootstrap": {
+    "version": "1.4.1",
+    "files": [
+      {
+        "path": "mods/kent-updater/core.js",
+        "sha256": "6f5fb94337b7c0bab3344d62a7c0c704c58c089ddd81564bca81bfb0835705c4",
+        "size": 11172
+      },
+      {
+        "path": "mods/kent-updater/main.js",
+        "sha256": "86ae098e6298aeee5ef928ba8ec8afad50d9f5f6928e5ebe4986031c53846c52",
+        "size": 22737
+      },
+      {
+        "path": "mods/kent-updater/mod.json",
+        "sha256": "01b446315873a7fde3a0d437372940d7c172986ff12793fa7b34608ed6aaeff5",
+        "size": 350
+      },
+      {
+        "path": "mods/kent-updater/updater.js",
+        "sha256": "c868becad26e32bf1b02fb3f27a06c94f6f51b20c844f22f8f38dfac4ae6e84f",
+        "size": 20541
+      }
+    ]
+  }
 }

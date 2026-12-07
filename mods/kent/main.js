@@ -8,6 +8,7 @@ import { spaces, machines, panes, agents, run, openOverlay, closeOverlay, props,
 import * as herdrApi from "herdr";
 import { iconChip } from "./icon-chip.js";
 import { checkKentUpdate } from "./update-check.js";
+import { lang, setLang, tr } from "./strings.js";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -36,8 +37,24 @@ const layoutOption = (key, fallback) => {
     return fallback;
   }
 };
+// What the keyboard cursor points at, as a stable name: the cursor survives a
+// redraw that moves the thing (a fold, a reorder) instead of staying on an index.
+function navKey(m) {
+  if (!m || m.drop) return null;
+  if (m.id) return `row:${m.id}`;
+  if (m.groupHead) return `group:${m.machine ?? ""}:${m.group}`;
+  if (m.parkedHead) return `parked-head:${m.machine ?? ""}`;
+  if (m.parked) return `parked:${m.machine ?? ""}:${m.project?.folder ?? ""}`;
+  if (m.machineHead) return `machine:${m.machine ?? ""}`;
+  if (m.agentsHere) return `agents:${m.machine ?? ""}`;
+  return null;
+}
+
 const compactDensity = () => layoutOption("density", "cozy") === "compact";
 const parkedVisible = () => layoutOption("parked", true) !== false;
+const tailVisible = () => layoutOption("git_tail", true) !== false;
+const groupCountsVisible = () => layoutOption("group_counts", true) !== false;
+const agentsHereVisible = () => layoutOption("agents_here", true) !== false;
 const rowHeight = ({ tree }, compact = compactDensity()) => compact ? 24 : (tree ? 26 : 28);
 const RAIL_CELL = 32;
 // A space's name never shrinks below this, so a short one ("api") stays readable
@@ -144,6 +161,58 @@ const groupId = () => `g${Date.now().toString(36)}${Math.random().toString(36).s
 const pendingGroupSpaces = [];
 let wakeGroupSpaces = null;
 const spaceCreations = new Map(); // machine/null -> in-flight creations on it
+
+// A destructive change can be taken back for a few seconds. The offer lives at
+// module level because the change is often made from a menu or dialog overlay,
+// while the row that offers to undo it is drawn by the sidebar.
+const UNDO_MS = 8000;
+let undoOffer = null; // { text, until, run }
+
+function offerUndo(text, run) {
+  undoOffer = { text, until: Date.now() + UNDO_MS, run };
+  groupSync.notify?.();
+}
+
+function liveUndo() {
+  if (!undoOffer) return null;
+  if (Date.now() >= undoOffer.until) {
+    undoOffer = null;
+    return null;
+  }
+  return undoOffer;
+}
+
+function takeUndo() {
+  const offer = liveUndo();
+  undoOffer = null;
+  groupSync.notify?.();
+  offer?.run();
+}
+
+function dismissUndo() {
+  if (!undoOffer) return;
+  undoOffer = null;
+  groupSync.notify?.();
+}
+
+// First run: nothing is grouped yet, so say how. It retires for good as soon as
+// a group exists (or the person dismisses it), so deleting the last group later
+// does not bring the hint back.
+const ONBOARD_KEY = "kent.onboarding-dismissed";
+const ONBOARD_MIN_SPACES = 3;
+let onboardingSettled = false;
+
+function onboardingHint(store, sp) {
+  if (shared(ONBOARD_KEY)) return false;
+  if (store.groups.length) {
+    if (!onboardingSettled) {
+      onboardingSettled = true;
+      setShared(ONBOARD_KEY, 1);
+    }
+    return false;
+  }
+  return sp.length >= ONBOARD_MIN_SPACES;
+}
 
 // A project is the folder a closed space worked in. Paths from two machines can
 // look alike, so the machine is part of the key. Trailing separators are noise.
@@ -388,6 +457,18 @@ function forgetProject(machine, folder) {
   const key = normPath(folder);
   if (!machineStore(machine).data.projects.some((p) => normPath(p.folder) === key)) return false;
   return enqueueGroupOp(machine, { type: "unpark", folder }, { label: "forget parked folder" });
+}
+
+// The row disappears the moment it is forgotten, so the way back is offered
+// from here rather than from the drawer.
+function forgetProjectWithUndo(machine, project) {
+  if (!forgetProject(machine, project.folder)) return false;
+  const title = project.name || projectTail(project.folder);
+  offerUndo(tr("forgotFolder", { name: title }), () => enqueueGroupOp(machine, {
+    type: "park",
+    item: { ...project },
+  }, { label: "undo forget parked folder" }));
+  return true;
 }
 
 // Machines added with `hc machine add --temp` stay out of `machines()` and
@@ -888,6 +969,32 @@ function applyGroupIntent(machine, intent, data) {
       pruneMachineData(data, machine);
       return data;
     }
+    // Undo of a delete: the group comes back where it was, with its members in
+    // the order they had. Members are removed from wherever they went first,
+    // because a space belongs to at most one group.
+    case "restore": {
+      const group = intent.group;
+      if (!group || typeof group.id !== "string" || !group.id) return null;
+      const before = JSON.stringify({ groups: data.groups, in: data.in });
+      if (!data.groups.some((g) => g.id === group.id)) {
+        const index = Number.isInteger(intent.index)
+          ? Math.max(0, Math.min(intent.index, data.groups.length))
+          : data.groups.length;
+        data.groups.splice(index, 0, {
+          id: group.id,
+          name: typeof group.name === "string" && group.name.trim() ? group.name : "Group",
+          folded: Boolean(group.folded),
+        });
+      }
+      data.in[group.id] ??= [];
+      for (const id of Array.isArray(intent.members) ? intent.members : []) {
+        if (typeof id !== "string" || !id || data.in[group.id].includes(id)) continue;
+        removeFromGroups(data, id);
+        data.in[group.id].push(id);
+      }
+      pruneMachineData(data, machine);
+      return JSON.stringify({ groups: data.groups, in: data.in }) !== before ? data : null;
+    }
     case "fold": {
       if (intent.defaultGroup) {
         if (data.defaultFolded === Boolean(intent.folded)) return null;
@@ -940,6 +1047,19 @@ function applyGroupIntent(machine, intent, data) {
       const before = JSON.stringify(data.projects);
       data.projects = mergeProjectLists(data.projects, intent.projects);
       return JSON.stringify(data.projects) !== before ? data : null;
+    }
+    // Undo of a whole-document replace (an import that replaced everything).
+    // It goes through the same CAS write as every other operation, so another
+    // client's later edits are seen and overwritten deliberately, not silently.
+    case "snapshot": {
+      const next = normalizeMachineData(intent.data, machine);
+      const shape = (d) => JSON.stringify({ groups: d.groups, in: d.in, defaultFolded: d.defaultFolded, projects: d.projects });
+      if (shape(data) === shape(next)) return null;
+      data.groups = next.groups;
+      data.in = next.in;
+      data.defaultFolded = next.defaultFolded;
+      data.projects = next.projects;
+      return data;
     }
     case "prune": {
       const before = JSON.stringify(data.in);
@@ -1061,7 +1181,8 @@ function enqueueGroupOp(machine, intent, {
     // while a render is reading the store. Avoid a nested shared-state write
     // there; normal user operations still update the compatibility snapshot.
     if (persist) writeLegacySnapshot();
-    if (intent.type === "park" || intent.type === "unpark" || intent.type === "parkMigrate") {
+    if (intent.type === "park" || intent.type === "unpark" || intent.type === "parkMigrate"
+      || intent.type === "restore" || intent.type === "snapshot") {
       writeProjectCache(st.machine, st.data.projects);
     }
   }
@@ -1664,7 +1785,7 @@ export default class Spaces extends View {
       this.switcher = p;
       this.switcherText = "";
       this.switcherAt = 0;
-      this.input = InputState.new({ value: "", placeholder: "Go to space" });
+      this.input = InputState.new({ value: "", placeholder: tr("goToSpace") });
       this.input.on("change", (_e, cx) => {
         this.switcherText = this.input.value();
         this.switcherAt = 0;
@@ -1679,7 +1800,7 @@ export default class Spaces extends View {
       this.born = {};
       return;
     }
-    if (p.role === "import" || p.role === "templates") {
+    if (p.role === "import" || p.role === "templates" || p.role === "bootstrap") {
       this.actionProps = p;
       this.at = 0;
       this.handle = cx.focus_handle();
@@ -1688,7 +1809,7 @@ export default class Spaces extends View {
     }
     if (p.role === "prompt") {
       this.prompt = p;
-      this.input = InputState.new({ value: p.value ?? "", placeholder: "Group name" });
+      this.input = InputState.new({ value: p.value ?? "", placeholder: tr("groupNamePlaceholder") });
       this.input.set_selected_range({ start: 0, end: this.input.value().length });
       this.input.on("change", (_e, cx) => cx.notify());
       this.input.on("submit", () => this.submitPrompt());
@@ -1755,7 +1876,8 @@ export default class Spaces extends View {
     this.filterFocused = false;
     this.filterAt = 0;
     this.filterPickId = null;
-    this.filterInput = InputState.new({ value: "", placeholder: "Filter spaces" });
+    this.navKey = null; // the list child the keyboard cursor is on, by name (see navKey)
+    this.filterInput = InputState.new({ value: "", placeholder: tr("filterSpaces") });
     this.filterInput.on("change", (_e, cx) => {
       this.filterText = this.filterInput.value();
       this.filterAt = 0;
@@ -1783,6 +1905,8 @@ export default class Spaces extends View {
           if (c === "next" || c === "prev") this.step(c === "next" ? 1 : -1);
           else if (/^select[1-9]$/.test(c)) this.selectSeen(Number(c.slice(6)));
           else if (c === "filter") this.toggleFilter(cx);
+          else if (c === "focus-list") this.focusList(cx);
+          else if (c === "lang") { setLang(lang() === "zh" ? "en" : "zh"); }
           else if (c === "switcher") this.openSwitcher();
           else if (c === "export-groups") await this.exportGroups(cx);
           else if (c === "import-groups") await this.pickGroupImport(cx);
@@ -1949,6 +2073,158 @@ export default class Spaces extends View {
     cx.notify();
   }
 
+  // Keys the sidebar answers while it has focus. Undo comes first: it is the
+  // only one that has to work right after a menu or dialog made the change.
+  handleListKey(event, cx) {
+    const key = String(event.key ?? "").toLocaleLowerCase();
+    const m = event.modifiers ?? {};
+    if (key === "z" && (m.platform || m.command || m.control || m.secondary) && liveUndo()) {
+      takeUndo();
+      cx.stop_propagation();
+      return true;
+    }
+    if (this.filtering) return this.handleFilterKey(event, cx);
+    const plain = !m.control && !m.command && !m.platform && !m.secondary && !m.alt;
+    const handled = (key === "down" || key === "up") && plain
+      ? (m.shift ? this.navShift(key === "down" ? 1 : -1, cx) : this.navMove(key === "down" ? 1 : -1, cx))
+      : (key === "left" || key === "right") && plain
+        ? this.navFold(key === "left" ? -1 : 1, cx)
+        : key === "enter" && plain
+          ? this.navActivate(cx)
+          : key === "escape" && this.navKey
+            ? (this.navKey = null, cx.notify(), true)
+            : false;
+    if (handled) cx.stop_propagation();
+    return handled;
+  }
+
+  // The list child under the keyboard cursor, or null while the cursor is off.
+  navItem() {
+    if (!this.navKey) return null;
+    return (this.listItems ?? []).find((m) => navKey(m) === this.navKey) ?? null;
+  }
+
+  navLand(at, cx) {
+    const key = navKey((this.listItems ?? [])[at]);
+    if (!key) return false;
+    this.navKey = key;
+    this.scroll?.scroll_to_item(at);
+    cx.notify();
+    return true;
+  }
+
+  // Arrows walk the drawn list. With the cursor off, the first press lands on the
+  // active row, so the cursor appears where the eye already is.
+  navMove(dir, cx) {
+    const items = this.listItems ?? [];
+    if (!items.length) return false;
+    const current = this.navItem();
+    let at = current ? items.indexOf(current) : -1;
+    if (!current) {
+      if (this.activeAt >= 0 && navKey(items[this.activeAt])) return this.navLand(this.activeAt, cx);
+      at = dir > 0 ? -1 : items.length;
+    }
+    for (let step = 0; step < items.length; step += 1) {
+      at += dir;
+      if (at < 0 || at >= items.length) return false;
+      if (this.navLand(at, cx)) return true;
+    }
+    return false;
+  }
+
+  navActivate(cx) {
+    const m = this.navItem();
+    if (!m) return false;
+    if (m.id) run("space.select", { id: m.id });
+    else if (m.groupHead) this.toggleGroup(m.group, m.machine ?? null);
+    else if (m.machineHead) this.toggleMachineFold(m.machine ?? null, cx);
+    else if (m.parkedHead) this.toggleParkedFold(m.machine ?? null, cx);
+    else if (m.parked && m.project) this.openParked(m.project, m.machine ?? null, cx);
+    else if (m.agentsHere) {
+      const machine = m.machine ?? null;
+      const first = firstAgentOnMachine(machine, agentsOnMachine(machine));
+      if (first) run("agent.focus", { terminal: first.address });
+    } else return false;
+    cx.notify();
+    return true;
+  }
+
+  // Left folds, right unfolds; on a row, left goes up to the group it sits in.
+  navFold(dir, cx) {
+    const m = this.navItem();
+    if (!m) return false;
+    const wanted = dir < 0;
+    const items = this.listItems ?? [];
+    if (m.groupHead) {
+      const data = machineStore(m.machine ?? null).data;
+      const folded = m.virtual ? Boolean(data.defaultFolded) : Boolean(data.groups.find((g) => g.id === m.group)?.folded);
+      if (folded !== wanted) this.setGroupFolded(m.group, m.machine ?? null, wanted);
+      return true;
+    }
+    if (m.machineHead) {
+      if (this.folded.has(m.machine ?? null) !== wanted) this.toggleMachineFold(m.machine ?? null, cx);
+      return true;
+    }
+    if (m.parkedHead) {
+      if (this.parkedFolded.has(m.machine ?? "") !== wanted) this.toggleParkedFold(m.machine ?? null, cx);
+      return true;
+    }
+    if (m.id && wanted) {
+      const at = items.indexOf(m);
+      for (let n = at - 1; n >= 0; n -= 1) {
+        const head = items[n];
+        if (head.machineHead || (head.machine ?? null) !== (m.machine ?? null)) break;
+        if (head.groupHead) { this.navLand(n, cx); break; }
+      }
+      return true;
+    }
+    return false;
+  }
+
+  // Shift-arrows move the thing under the cursor: a group past its neighbour, a
+  // row past the row next to it. A row never changes group this way; that is what
+  // the menu and dragging are for.
+  navShift(dir, cx) {
+    const m = this.navItem();
+    if (!m) return false;
+    if (m.groupHead) {
+      if (!m.virtual) this.moveGroup(m.group, dir);
+      return true;
+    }
+    if (m.id) {
+      const items = this.listItems ?? [];
+      const at = items.indexOf(m);
+      for (let n = at + dir; n >= 0 && n < items.length; n += dir) {
+        const other = items[n];
+        if (other.machineHead || (other.machine ?? null) !== (m.machine ?? null)) break;
+        if (other.id && (other.group ?? null) === (m.group ?? null)) { this.dropOn(m.id, other.id); break; }
+      }
+      return true;
+    }
+    return false;
+  }
+
+  toggleMachineFold(machine, cx) {
+    if (this.folded.has(machine)) this.folded.delete(machine);
+    else this.folded.add(machine);
+    localStorage.setItem("machines.folded", JSON.stringify([...this.folded]));
+    cx.notify();
+  }
+
+  toggleParkedFold(machine, cx) {
+    const key = machine ?? "";
+    if (this.parkedFolded.has(key)) this.parkedFolded.delete(key);
+    else this.parkedFolded.add(key);
+    localStorage.setItem(PARKED_FOLDED_KEY, JSON.stringify([...this.parkedFolded]));
+    cx.notify();
+  }
+
+  focusList(cx) {
+    this.handle.focus();
+    if (!this.navKey) this.navMove(1, cx);
+    else cx.notify();
+  }
+
   handleFilterKey(event, cx) {
     if (!this.filtering) return false;
     const key = String(event.key ?? "").toLocaleLowerCase();
@@ -2039,6 +2315,11 @@ export default class Spaces extends View {
     const due = this.due(now, sp, ps);
     if (due.size) this.refreshGit(due, cx);
     this.trackPresence(sp, ps, machines(), cx);
+    // An undo offer is only good for a few seconds; this tick is what takes it away.
+    if (undoOffer && now >= undoOffer.until) {
+      undoOffer = null;
+      cx.notify();
+    }
     // Dead ids are pruned here at most once a minute, and inline with every
     // membership write; a core write only happens when something was removed.
     if (now - (this.prunedAt ?? 0) > PRUNE_EVERY) {
@@ -2472,10 +2753,10 @@ export default class Spaces extends View {
       .text_color(t.muted)
       .cursor_pointer()
       .hover(s => s.bg(t.hover).text_color(t.foreground))
-      .tooltip(`The rows in view are on ${m ?? "this computer"}. Click for its header.`)
+      .tooltip(tr("rowsInView", { machine: m ?? tr("thisComputer") }))
       .on_click(() => this.scroll.scroll_to_item(this.caption?.head ?? 0))
       .child(svg(`mods/workspace-chrome/${m ? "server" : "monitor"}.svg`).size(11).flex_none())
-      .child(div().min_w(0).truncate().font_semibold().child(m ?? "This computer"));
+      .child(div().min_w(0).truncate().font_semibold().child(m ?? tr("thisComputer")));
   }
 
   groupsFor(machine, data = readStore()) {
@@ -2539,7 +2820,18 @@ export default class Spaces extends View {
   deleteGroup(id) {
     const machine = this.machineOfGroup(id);
     if (machine === undefined) return;
+    const data = machineStore(machine).data;
+    const at = data.groups.findIndex((g) => g.id === id);
+    if (at === -1) return;
+    const group = data.groups[at];
+    const members = [...(data.in[id] ?? [])];
     enqueueGroupOp(machine, { type: "delete", id }, { label: "delete group" });
+    offerUndo(tr("deletedGroup", { name: group.name }), () => enqueueGroupOp(machine, {
+      type: "restore",
+      group: { id: group.id, name: group.name, folded: group.folded },
+      index: at,
+      members,
+    }, { label: "undo delete group" }));
   }
 
   toggleGroup(id, machine = null) {
@@ -2647,7 +2939,7 @@ export default class Spaces extends View {
         created = this.createdSpace(before, request);
       }
       if (!created) {
-        this.showNotice(request.notice ?? "Couldn't create the new space.", cx);
+        this.showNotice(request.notice ?? tr("createSpaceFailed"), cx);
         return;
       }
       // A brand-new space is in no group; default membership needs no write.
@@ -2744,9 +3036,9 @@ export default class Spaces extends View {
   async exportGroups(cx) {
     try {
       const { path, payload } = await this.writeGroupExport(this.activeMachine());
-      notify({ title: "Kent groups exported", body: `${payload.groups.length} groups written to ${path}` });
+      notify({ title: tr("exportedTitle"), body: tr("exportedBody", { n: payload.groups.length, path }) });
     } catch (e) {
-      this.showNotice(`Couldn't export groups: ${e.message ?? e}`, cx);
+      this.showNotice(tr("exportFailed", { error: e.message ?? e }), cx);
     }
   }
 
@@ -2790,13 +3082,14 @@ export default class Spaces extends View {
         props: { role: "import", import: data, path, machine, summary },
       });
     } catch (e) {
-      this.showNotice(`Couldn't import groups: ${e.message ?? e}`, cx);
+      this.showNotice(tr("importFailed", { error: e.message ?? e }), cx);
     }
   }
 
   applyImport(data, machine, replace = false) {
     machine = machine ?? null;
     const current = machineStore(machine).data;
+    const before = replace ? copyMachineData(current) : null;
     const idMap = {};
     if (replace) {
       for (const group of current.groups) enqueueGroupOp(machine, { type: "delete", id: group.id }, { label: "replace groups" });
@@ -2832,6 +3125,14 @@ export default class Spaces extends View {
     for (const project of [...data.projects].reverse()) {
       enqueueGroupOp(machine, { type: "park", item: { ...project, group: idMap[project.group] ?? project.group ?? null } }, { label: "import parked folder" });
     }
+    // A replace throws away everything that was there: keep the way back for a
+    // few seconds, written through the same queue as the import itself.
+    if (before) {
+      offerUndo(tr("replacedGroups"), () => enqueueGroupOp(machine, {
+        type: "snapshot",
+        data: before,
+      }, { label: "undo replace groups" }));
+    }
     return skipped;
   }
 
@@ -2842,10 +3143,12 @@ export default class Spaces extends View {
       if (replace) await this.writeGroupExport(p.machine ?? null);
       const skipped = this.applyImport(p.import, p.machine ?? null, replace);
       const missing = this.unmatchedImportEntries(p.import, p.machine ?? null);
-      const detail = missing.length ? `${missing.length} skipped: ${missing.slice(0, 3).join(", ")}${missing.length > 3 ? ", …" : ""}` : "Import queued.";
-      notify({ title: replace ? "Kent groups replaced" : "Kent groups merged", body: detail });
+      const detail = missing.length
+        ? tr("importSkipped", { n: missing.length, names: `${missing.slice(0, 3).join(", ")}${missing.length > 3 ? ", …" : ""}` })
+        : tr("importQueued");
+      notify({ title: replace ? tr("replacedTitle") : tr("mergedTitle"), body: detail });
     } catch (e) {
-      notify({ title: "Kent import failed", body: e.message ?? String(e), level: "error" });
+      notify({ title: tr("importFailedTitle"), body: e.message ?? String(e), level: "error" });
     }
   }
 
@@ -2854,12 +3157,12 @@ export default class Spaces extends View {
       const text = await readTextFile(`${appHome()}/kent.projects.json`).catch(() => null);
       const templates = validProjectTemplates(JSON.parse(text ?? "[]"));
       if (!templates.length) {
-        this.showNotice("No project templates found in kent.projects.json.", cx);
+        this.showNotice(tr("noTemplates"), cx);
         return;
       }
       openOverlay({ mod: "kent", kind: "popup", width: 430, props: { role: "templates", templates, machine: this.activeMachine() } });
     } catch (e) {
-      this.showNotice(`Couldn't read project templates: ${e.message ?? e}`, cx);
+      this.showNotice(tr("readTemplatesFailed", { error: e.message ?? e }), cx);
     }
   }
 
@@ -2885,6 +3188,39 @@ export default class Spaces extends View {
     });
   }
 
+  // The updater cannot replace itself through an older copy of itself, so a
+  // release that ships a newer bootstrap needs one manual reinstall. The sidebar
+  // never writes installed files; it says what to run and copies it.
+  renderBootstrapDialog() {
+    const t = theme();
+    const p = this.actionProps ?? {};
+    const command = "git clone https://github.com/bioShaun/herdr-kent.git && cd herdr-kent && scripts/install.sh";
+    return v_flex().track_focus(this.handle).size_full().p(14).gap(10).bg(t.popover).text_size(13)
+      .on_key_down((e) => { if (e.key === "escape") closeOverlay(p.overlay); })
+      .child(div().font_semibold().child(tr("bootstrapTitle")))
+      .child(div().text_color(t.muted).child(p.version
+        ? tr("bootstrapBodyVersion", { version: p.version })
+        : tr("bootstrapBody")))
+      .child(div().text_color(t.muted).child(tr("bootstrapHow")))
+      .child(h_flex().gap(6).items_center().p(8).rounded(7).bg(t.raised).border_1().border_color(t.input)
+        .child(div().flex_1().min_w(0).text_size(11).text_color(t.foreground).child(command))
+        .child(div().id("kent-bootstrap-copy").flex_none().px(6).py(2).rounded(4).text_size(11)
+          .text_color(t.foreground).bg(t.input).cursor_pointer().hover((s) => s.bg(t.hover))
+          .on_click((_e, cx) => { cx.write_to_clipboard(command); this.copiedBootstrap = true; cx.notify(); })
+          .child(this.copiedBootstrap ? tr("copied") : tr("copy"))))
+      .child(div().flex_1())
+      .child(h_flex().gap(8).justify_end()
+        .child(div().px(10).h(28).rounded(7).flex().items_center().cursor_pointer()
+          .text_color(t.muted).bg(t.raised).hover((x) => x.bg(t.hover))
+          .on_click(() => {
+            if (p.version) setShared("kent.bootstrap-dismissed", p.version);
+            closeOverlay(p.overlay);
+          }).child(tr("dontShowAgain")))
+        .child(div().px(10).h(28).rounded(7).flex().items_center().cursor_pointer()
+          .text_color(t.foreground).bg(t.raised).hover((x) => x.bg(t.hover))
+          .on_click(() => closeOverlay(p.overlay)).child(tr("close"))));
+  }
+
   renderImportDialog() {
     const t = theme();
     const p = this.actionProps ?? {};
@@ -2894,16 +3230,16 @@ export default class Spaces extends View {
       .on_click(action).child(label);
     return v_flex().track_focus(this.handle).size_full().p(14).gap(10).bg(t.popover).text_size(13)
       .on_key_down((e) => { if (e.key === "escape") closeOverlay(p.overlay); })
-      .child(div().font_semibold().child("Import Kent groups?"))
-      .child(div().text_color(t.muted).child(`${s.groups ?? 0} groups · ${s.matched ?? 0}/${s.entries ?? 0} spaces matched · ${s.projects ?? 0} Parked`))
-      .when((s.unmatched ?? 0) > 0, (el) => el.child(div().text_color(t.blocked).child(`${s.unmatched} spaces have no current folder/name match and will be skipped.`)))
+      .child(div().font_semibold().child(tr("importTitle")))
+      .child(div().text_color(t.muted).child(tr("importSummary", { groups: s.groups ?? 0, matched: s.matched ?? 0, entries: s.entries ?? 0, projects: s.projects ?? 0 })))
+      .when((s.unmatched ?? 0) > 0, (el) => el.child(div().text_color(t.blocked).child(tr("importUnmatched", { n: s.unmatched }))))
       .children((s.missing ?? []).slice(0, 3).map((name) => div().max_w(380).truncate().text_size(11).text_color(t.dim).child(`· ${name}`)))
       .when((s.missing ?? []).length > 3, (el) => el.child(div().text_size(11).text_color(t.dim).child("· …")))
       .child(div().flex_1())
       .child(h_flex().gap(8).justify_end()
-        .child(button("Cancel", () => closeOverlay(p.overlay)))
-        .child(button("Merge", () => this.runImport(false)))
-        .child(button("Replace", () => this.runImport(true), true)));
+        .child(button(tr("cancel"), () => closeOverlay(p.overlay)))
+        .child(button(tr("merge"), () => this.runImport(false)))
+        .child(button(tr("replace"), () => this.runImport(true), true)));
   }
 
   renderTemplates() {
@@ -2919,7 +3255,7 @@ export default class Spaces extends View {
         else return;
         cx.notify();
       })
-      .child(div().px(8).pb(5).text_size(11).text_color(t.dim).child("Open project template"))
+      .child(div().px(8).pb(5).text_size(11).text_color(t.dim).child(tr("openProjectTemplate")))
       .children(templates.map((item, i) => h_flex().h(34).px(8).rounded(7).items_center().gap(8)
         .when(i === this.at, (el) => el.bg(t.selected))
         .when(i !== this.at, (el) => el.hover((s) => s.bg(t.hover)))
@@ -2962,8 +3298,8 @@ export default class Spaces extends View {
       return rows.sort((x, y) => (rank.get(x.w.id) ?? 1000) - (rank.get(y.w.id) ?? 1000) || x.index - y.index);
     }
     return rows.flatMap((row) => {
-      const machine = row.w.machine ?? "This computer";
-      const group = row.group?.name ?? "Default";
+      const machine = row.w.machine ?? tr("thisComputer");
+      const group = row.group?.name ?? tr("defaultGroup");
       const score = fuzzyBest(query, [row.w.name, row.git?.repo, row.w.branch, machine, group, row.w.folder]);
       return score === null ? [] : [{ ...row, score }];
     }).sort((x, y) => y.score - x.score || x.index - y.index);
@@ -3014,10 +3350,10 @@ export default class Spaces extends View {
       .child(h_flex().h(32).px(8).gap(7).items_center().rounded(7).border_1().border_color(t.input).bg(t.background)
         .child(svg("mods/workspace-chrome/search.svg").size(13).flex_none().text_color(t.dim))
         .child(Input.new(this.input).flex_1().h(28).text_size(13).text_color(t.foreground)))
-      .when(results.length === 0, (el) => el.child(div().px(8).py(10).text_color(t.dim).child("No matching spaces")))
+      .when(results.length === 0, (el) => el.child(div().px(8).py(10).text_color(t.dim).child(tr("noMatchingSpaces"))))
       .children(shown.map((row, i) => {
-        const machine = row.w.machine ?? "This computer";
-        const group = row.group?.name ?? "Default";
+        const machine = row.w.machine ?? tr("thisComputer");
+        const group = row.group?.name ?? tr("defaultGroup");
         return h_flex()
           .id(`kent-switch-${row.w.id}`)
           .h(42)
@@ -3037,7 +3373,7 @@ export default class Spaces extends View {
   syncNeedsYouBadge(count) {
     const enabled = shared("kent.badge") !== false;
     const badge = enabled && count > 0 ? String(count) : null;
-    const title = enabled && count > 0 ? `Kent · ${count} need you` : null;
+    const title = enabled && count > 0 ? tr("windowTitleNeedsYou", { n: count }) : null;
     if (badge !== (this.badgeText ?? null)) {
       this.badgeText = badge;
       if (typeof setBadge === "function") setBadge(badge);
@@ -3066,7 +3402,7 @@ export default class Spaces extends View {
     if (!name) return null;
     const machine = p.machine ?? null;
     const clash = readStore().groups.find((g) => (g.machine ?? null) === machine && g.id !== p.group && g.name === name);
-    return clash ? `A group named “${name}” already exists` : null;
+    return clash ? tr("groupExists", { name }) : null;
   }
 
   submitPrompt() {
@@ -3279,7 +3615,7 @@ export default class Spaces extends View {
         meta.push({ parkedHead: true, machine, h: this.dense ? 28 : 30 });
       } else if (entry.kind === "parked") {
         items.push(this.parkedRow(entry.project, machine, t, entry.index));
-        meta.push({ parked: true, machine, h: this.dense ? 24 : 28 });
+        meta.push({ parked: true, machine, project: entry.project, h: this.dense ? 24 : 28 });
       } else {
         items.push(draw({ ...entry.r, group: entry.group }, entry.n));
         meta.push({ id: entry.r.w.id, group: entry.group, machine, h: rowHeight(entry.r, this.dense) });
@@ -3298,9 +3634,9 @@ export default class Spaces extends View {
     const rested = this.ringKey === g.id && this.ringMachine === (machine ?? null);
     const highlighted = this.pressed !== null && this.overGroup === g.id && this.over === null && sameMachine && rested;
     const countsTip = [
-      counts.blocked ? `${counts.blocked} blocked` : null,
-      counts.done ? `${counts.done} done` : null,
-      counts.working ? `${counts.working} working` : null,
+      counts.blocked ? tr("countBlocked", { n: counts.blocked }) : null,
+      counts.done ? tr("countDone", { n: counts.done }) : null,
+      counts.working ? tr("countWorking", { n: counts.working }) : null,
     ].filter(Boolean).join(", ");
     return h_flex()
       .id(`kent-group-${machine ?? "local"}-${g.id}`)
@@ -3314,6 +3650,7 @@ export default class Spaces extends View {
       .border_1()
       .border_color(highlighted ? t.accent : "#00000000")
       .when(highlighted, (el) => el.bg(t.selected))
+      .when(this.navKey === `group:${machine ?? ""}:${g.id}`, (el) => el.border_color(t.accent).bg(t.selected))
       .when(!highlighted, (el) => el.hover((s) => s.bg(t.hover)))
       .text_size(11)
       .font_semibold()
@@ -3355,7 +3692,7 @@ export default class Spaces extends View {
         cx.notify();
       })
       .child(svg("mods/workspace-chrome/folder.svg").size(12).flex_none().text_color(t.dim))
-      .child(div().flex_1().min_w(0).truncate().child(g.name))
+      .child(div().flex_1().min_w(0).truncate().child(g.virtual ? tr("defaultGroup") : g.name))
       // A folded group is a closed drawer: it still says who is inside and
       // whether anyone needs you. Unfolded groups stay quiet; their rows show it.
       .when(g.folded && counts.working > 0, (el) => el.child(h_flex().flex_none().gap(1).items_center()
@@ -3367,17 +3704,17 @@ export default class Spaces extends View {
       .when(g.folded && counts.done > 0, (el) => el.child(h_flex().flex_none().gap(1).items_center()
         .child(div().text_size(8).text_color(t.done).child("●"))
         .child(div().text_size(10).text_color(t.done).child(String(counts.done)))))
-      .child(div().flex_none().text_size(10.5).text_color(t.dim)
-        .child(total !== members.length ? `${members.length}/${total}` : String(members.length)))
+      .when(this.showCounts !== false, (el) => el.child(div().flex_none().text_size(10.5).text_color(t.dim)
+        .child(total !== members.length ? `${members.length}/${total}` : String(members.length))))
       .child(div().id(`kent-group-new-${machine ?? "local"}-${g.id}`).size(20).flex_none().flex().items_center().justify_center().rounded(5)
         .text_color(t.dim)
         .when(busy, (el) => el
-          .tooltip("Creating a space…")
+          .tooltip(tr("creatingSpace"))
           .child(svg("mods/workspace-chrome/spinner.svg").size(10).flex_none().text_color(t.working).spin(900)))
         .when(!busy, (el) => el
           .cursor_pointer()
           .hover((s) => s.bg(t.hover).text_color(t.foreground))
-          .tooltip(`New space in ${g.name}`)
+          .tooltip(tr("newSpaceIn", { name: g.name }))
           .on_click((_e, cx) => {
             cx.stop_propagation();
             const active = spaces().find((s) => s.active && (s.machine ?? null) === (machine ?? null));
@@ -3391,7 +3728,7 @@ export default class Spaces extends View {
 
   agentsHereRow(machine, living, t, collapsed) {
     const n = living.length;
-    const label = n === 1 ? "1 agent here" : `${n} agents here`;
+    const label = n === 1 ? tr("agentsHereOne") : tr("agentsHere", { n });
     const first = firstAgentOnMachine(machine, living);
     const open = () => {
       if (!first) return;
@@ -3409,8 +3746,9 @@ export default class Spaces extends View {
       .text_size(12)
       .text_color(t.dim)
       .hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .when(this.navKey === `agents:${machine ?? ""}`, (el) => el.bg(t.selected))
       .cursor_pointer()
-      .tooltip(first ? `Open ${first.space_name || first.address} on ${machine ?? "this computer"}` : label)
+      .tooltip(first ? tr("openAgentOn", { name: first.space_name || first.address, machine: machine ?? tr("thisComputer") }) : label)
       .on_click((_e, cx) => { cx.stop_propagation(); open(); })
       .when(collapsed, (el) => el.w(RAIL_CELL).rounded(6).justify_center().child(String(n)))
       .when(!collapsed, (el) => el
@@ -3438,7 +3776,6 @@ export default class Spaces extends View {
   }
 
   parkedHead(machine, count, folded, t) {
-    const key = machine ?? "";
     return h_flex()
       .id(`kent-parked-${machine ?? "local"}`)
       .h(this.dense ? 22 : 24)
@@ -3449,19 +3786,15 @@ export default class Spaces extends View {
       .items_center()
       .rounded(6)
       .hover((s) => s.bg(t.hover))
+      .when(this.navKey === `parked-head:${machine ?? ""}`, (el) => el.bg(t.selected))
       .text_size(11)
       .font_semibold()
       .text_color(t.dim)
       .cursor_pointer()
-      .tooltip("Closed spaces keep their folder here; click one to reopen it.")
-      .on_click((_e, cx) => {
-        if (folded) this.parkedFolded.delete(key);
-        else this.parkedFolded.add(key);
-        localStorage.setItem(PARKED_FOLDED_KEY, JSON.stringify([...this.parkedFolded]));
-        cx.notify();
-      })
+      .tooltip(tr("parkedTip"))
+      .on_click((_e, cx) => this.toggleParkedFold(machine, cx))
       .child(svg("mods/workspace-chrome/archive.svg").size(12).flex_none().text_color(t.dim))
-      .child(div().flex_1().min_w(0).truncate().child("Parked"))
+      .child(div().flex_1().min_w(0).truncate().child(tr("parked")))
       .child(div().flex_none().text_size(10.5).text_color(t.dim).child(String(count)))
       .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(10).flex_none().text_color(t.dim));
   }
@@ -3479,6 +3812,7 @@ export default class Spaces extends View {
       .rounded(7)
       .cursor_pointer()
       .hover((s) => s.bg(t.hover))
+      .when(this.navKey === `parked:${machine ?? ""}:${project.folder}`, (el) => el.bg(t.selected))
       .on_click((_e, cx) => this.openParked(project, machine, cx))
       .child(svg("mods/workspace-chrome/folder.svg").size(13).flex_none().text_color(t.dim))
       .child(div().flex_1().min_w(0).truncate().child(title).tooltip(project.folder))
@@ -3495,10 +3829,10 @@ export default class Spaces extends View {
         .text_color(t.dim)
         .cursor_pointer()
         .hover((s) => s.bg(t.hover).text_color(t.foreground))
-        .tooltip("Forget this folder")
+        .tooltip(tr("forgetFolder"))
         .on_click((_e, cx) => {
           cx.stop_propagation();
-          if (forgetProject(machine, project.folder)) cx.notify();
+          if (forgetProjectWithUndo(machine, project)) cx.notify();
         })
         .child(svg("mods/workspace-chrome/x.svg").size(8)));
   }
@@ -3511,7 +3845,7 @@ export default class Spaces extends View {
       folder: project.folder,
       name: project.named && project.name ? project.name : null,
       parkKey: { machine, folder: project.folder },
-      notice: `Couldn't reopen ${project.name || projectTail(project.folder)} — is the folder still there?`,
+      notice: tr("reopenFailed", { name: project.name || projectTail(project.folder) }),
     });
   }
 
@@ -3556,7 +3890,7 @@ export default class Spaces extends View {
         cx.notify();
       })
       .child(svg("mods/workspace-chrome/folder.svg").size(12).flex_none())
-      .child("Move to default");
+      .child(tr("menuMoveToDefault"));
   }
 
   // The rows, under a header per machine once one isn't this computer. Returns the list's
@@ -3586,7 +3920,7 @@ export default class Spaces extends View {
       return layout === "loading" || (!layout && this.machines.some(k => k.name === m && k.state === "connected"))
         || sp.some(s => (s.machine ?? null) === m && !this.shown.has(s.id));
     };
-    const loadingRow = m => h_flex().id(`machine-loading-${m ?? "local"}`).h(28).flex_none().px(collapsed ? 0 : 8).items_center().when(collapsed, el => el.justify_center()).text_size(12).text_color(t.dim).child(collapsed ? "…" : "Loading…");
+    const loadingRow = m => h_flex().id(`machine-loading-${m ?? "local"}`).h(28).flex_none().px(collapsed ? 0 : 8).items_center().when(collapsed, el => el.justify_center()).text_size(12).text_color(t.dim).child(collapsed ? "…" : tr("loading"));
     if (!remote.length) {
       this.machineHeadAt.set("", 0);
       if (loading(null) && !rows.length) return [[loadingRow(null), { machine: null, h: 28 }]];
@@ -3610,39 +3944,40 @@ export default class Spaces extends View {
       const badge = div().absolute().right(-3).bottom(-2).size(6).rounded(3).border_1().border_color(t.chrome).bg(connected ? t.ansi2 : t.dim);
       const head = h_flex().id(`machine-${m ?? "local"}`).h(26).flex_none().px(collapsed ? 0 : 8).gap(7).items_center().rounded(6).text_size(11).font_semibold().text_color(t.muted)
         .when(!collapsed && machineIndex > 0, el => el.mt(6))
-        .when(collapsed, el => el.mt(4).w(RAIL_CELL).justify_center().tooltip(login ? `${m} needs a login: run ${login}. Click for Copy.` : m ? `${m} · ${connected ? "connected" : (machine?.state ?? "asleep").replace(/_/g, " ")}` : "This computer"))
+        .when(collapsed, el => el.mt(4).w(RAIL_CELL).justify_center().tooltip(login
+          ? tr("needsLoginTip", { machine: m, command: login })
+          : m ? tr("machineStateTip", { machine: m, state: connected ? tr("connected") : (machine?.state ?? "asleep").replace(/_/g, " ") }) : tr("thisComputer")))
         .cursor_pointer().hover(s => s.bg(t.hover))
+        .when(this.navKey === `machine:${m ?? ""}`, el => el.bg(t.selected))
         .on_click((_e, cx) => {
           if (collapsed && login) { run("app.settings", { section: "machines" }); return; }
-          folded ? this.folded.delete(m) : this.folded.add(m);
-          localStorage.setItem("machines.folded", JSON.stringify([...this.folded]));
-          cx.notify();
+          this.toggleMachineFold(m, cx);
         })
         .when(machine?.keeps_running_after_logout === false, el => el.child(div().id(`machine-logout-${m}`)
-          .flex_none().text_color(t.blocked).tooltip("Agents stop when you disconnect. Click for the fix.")
+          .flex_none().text_color(t.blocked).tooltip(tr("agentsStopTip"))
           .on_click((_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "machine-add", kind: "dialog", width: 560 }); }).child("⚠")))
         .child(div().relative().flex_none().child(icon).when(Boolean(m), el => el.child(badge)))
-        .when(!collapsed, el => el.child(div().flex_1().truncate().child(m ?? "This computer"))
+        .when(!collapsed, el => el.child(div().flex_1().truncate().child(m ?? tr("thisComputer")))
           .when(!connected && !rebuilt && !login, el => el.child(div().flex_none().child((machine?.state ?? "asleep").replace(/_/g, " "))))
           .when(rebuilt, el => el.child(h_flex().flex_none().gap(3).items_center()
-            .child(div().max_w(140).truncate().child(repair?.error || "rebuilt ·"))
+            .child(div().max_w(140).truncate().child(repair?.error || tr("rebuilt")))
             .child(div().id(`machine-connect-${m}`).text_color(repair?.error ? t.blocked : t.muted)
               .hover(s => s.text_color(t.foreground))
-              .tooltip(repair?.error || "This machine was rebuilt or replaced. Click to connect to the new one.")
+              .tooltip(repair?.error || tr("rebuiltTip"))
               .on_click((_e, cx) => { cx.stop_propagation(); this.reconnect(machine, cx); })
-              .child(repair?.busy ? "Connecting…" : "Connect"))))
+              .child(repair?.busy ? tr("connecting") : tr("connect")))))
           .when(connected, el => el
             .child(div().id(`machine-group-${m ?? "local"}`).size(20).flex_none().flex().items_center().justify_center().rounded(5).hover(s => s.bg(t.hover).text_color(t.foreground))
-              .tooltip("New group")
+              .tooltip(tr("newGroup"))
               .on_click((_e, cx) => { cx.stop_propagation(); this.openGroupPrompt(m); })
               .child(svg("mods/workspace-chrome/folder-plus.svg").size(11)))
             .child(div().id(`machine-add-${m ?? "local"}`).size(20).flex_none().flex().items_center().justify_center().rounded(5)
               .when(this.creatingFor(m, null), (el) => el
-                .tooltip("Creating a space…")
+                .tooltip(tr("creatingSpace"))
                 .child(svg("mods/workspace-chrome/spinner.svg").size(11).flex_none().text_color(t.working).spin(900)))
               .when(!this.creatingFor(m, null), (el) => el
                 .hover((s) => s.bg(t.hover).text_color(t.foreground))
-                .tooltip("New space")
+                .tooltip(tr("newSpace"))
                 .on_click((_e, cx) => { cx.stop_propagation(); this.newSpaceInGroup(defaultGroupFor(m, machineStore(m).data), m, cx); })
                 .child(svg("mods/workspace-chrome/plus.svg").size(11)))))
           .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(11).flex_none()));
@@ -3650,7 +3985,7 @@ export default class Spaces extends View {
       const empty = h_flex().id(`machine-new-${m ?? "local"}`).h(28).flex_none().px(collapsed ? 0 : 8).gap(7).items_center().rounded(7)
         .text_size(12).text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground))
         .on_click((_e, cx) => this.newSpaceInGroup(defaultGroupFor(m, machineStore(m).data), m, cx))
-        .when(collapsed, el => el.w(RAIL_CELL).rounded(6).justify_center().tooltip(emptyBusy ? "Creating a space…" : `New space on ${m ?? "this computer"}`)
+        .when(collapsed, el => el.w(RAIL_CELL).rounded(6).justify_center().tooltip(emptyBusy ? tr("creatingSpace") : tr("newSpaceOn", { machine: m ?? tr("thisComputer") }))
           .child(h_flex().size(18).rounded(5).border_1().border_color(t.dim).items_center().justify_center()
             .child(emptyBusy
               ? svg("mods/workspace-chrome/spinner.svg").size(10).flex_none().text_color(t.working).spin(900)
@@ -3659,7 +3994,7 @@ export default class Spaces extends View {
           .child(emptyBusy
             ? svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)
             : svg("mods/workspace-chrome/plus.svg").size(12))
-          .child(emptyBusy ? "Creating…" : "New space there"));
+          .child(emptyBusy ? tr("creating") : tr("newSpaceThere")));
       if (!collapsed && rebuilt) {
         this.machineHeadAt.set(m ?? "", before);
         before += 1;
@@ -3668,20 +4003,20 @@ export default class Spaces extends View {
       }
       const cell = collapsed ? railCell : (el) => el;
       const guidance = !collapsed && login ? [v_flex().px(8).pb(6).gap(3).flex_none()
-        .child(div().text_size(11).text_color(t.blocked).child("needs a login: run"))
+        .child(div().text_size(11).text_color(t.blocked).child(tr("needsLoginRun")))
         .child(h_flex().gap(5).items_center()
           .child(div().flex_1().min_w(0).truncate().tooltip(login).text_size(11).text_color(t.muted).child(login))
           .child(div().id(`machine-login-copy-${m}`).flex_none().px(5).py(2).rounded(4)
             .text_size(11).text_color(t.foreground).bg(t.raised).cursor_pointer().hover(s => s.bg(t.hover))
             .on_click((_e, cx) => { cx.stop_propagation(); cx.write_to_clipboard(login); this.copiedLogin = login; cx.notify(); })
-            .child(this.copiedLogin === login ? "Copied" : "Copy")))] : [];
+            .child(this.copiedLogin === login ? tr("copied") : tr("copy"))))] : [];
       const packed = folded ? null : this.machineRows(m, mine, draw, t, collapsed, store, base, this.parkedFor(m, sp, ps));
       // A login note is two lines: its height here is an estimate.
       const living = agentsOnMachine(m);
       const content = !packed ? []
         : packed.items.length ? packed.items.map((el, n) => [el, packed.meta[n]])
         : loading(m) ? [[loadingRow(m), { machine: m, h: 28 }]]
-        : living.length ? [[cell(this.agentsHereRow(m, living, t, collapsed)), { machine: m, h: 28, agentsHere: true }]]
+        : living.length && this.showAgentsHere !== false ? [[cell(this.agentsHereRow(m, living, t, collapsed)), { machine: m, h: 28, agentsHere: true }]]
         : [[cell(empty), { machine: m, h: 28 }]];
       const items = [[cell(head), { machineHead: true, machine: m, h: 26 + (collapsed ? 4 : machineIndex > 0 ? 6 : 0) }], ...guidance.map((el) => [el, { machine: m, h: 46 }]), ...content];
       this.machineHeadAt.set(m ?? "", before);
@@ -3709,16 +4044,16 @@ export default class Spaces extends View {
       const own = this.groupsFor(group.machine ?? null, data);
       const at = own.findIndex((g) => g.id === p.id);
       const moves = [
-        ...(at > 0 ? [{ label: "Move up", action: "group-up" }] : []),
-        ...(at !== -1 && at < own.length - 1 ? [{ label: "Move down", action: "group-down" }] : []),
+        ...(at > 0 ? [{ label: tr("menuMoveUp"), action: "group-up" }] : []),
+        ...(at !== -1 && at < own.length - 1 ? [{ label: tr("menuMoveDown"), action: "group-down" }] : []),
       ];
       return [
-        { label: "New space in group", icon: "plus", action: "new-space" },
-        { label: group.folded ? "Unfold group" : "Fold group", icon: "folder", action: "fold" },
-        { label: "Rename group…", icon: "square-pen", action: "rename-group" },
+        { label: tr("menuNewSpaceInGroup"), icon: "plus", action: "new-space" },
+        { label: group.folded ? tr("menuUnfold") : tr("menuFold"), icon: "folder", action: "fold" },
+        { label: tr("menuRenameGroup"), icon: "square-pen", action: "rename-group" },
         ...(moves.length ? [{ separator: true }, ...moves] : []),
         { separator: true },
-        { label: "Delete group", icon: "x", action: "delete-group", danger: true },
+        { label: tr("menuDeleteGroup"), icon: "x", action: "delete-group", danger: true },
       ];
     }
     const machine = p.machine ?? null;
@@ -3727,19 +4062,19 @@ export default class Spaces extends View {
     const current = this.groupOf(p.id, machine, data);
     const git = p.git ?? null;
     return [
-      { label: "Open", icon: "terminal", action: "open" },
-      { label: "Rename", icon: "square-pen", action: "rename" },
+      { label: tr("menuOpen"), icon: "terminal", action: "open" },
+      { label: tr("menuRename"), icon: "square-pen", action: "rename" },
       ...(git ? [
-        { label: "New worktree", icon: "git-branch", action: "worktree", worktree: "new" },
-        { label: "Open worktree", icon: "git-branch", action: "worktree", worktree: "open" },
+        { label: tr("menuNewWorktree"), icon: "git-branch", action: "worktree", worktree: "new" },
+        { label: tr("menuOpenWorktree"), icon: "git-branch", action: "worktree", worktree: "open" },
       ] : []),
-      ...(git?.linked ? [{ label: "Remove worktree", icon: "git-branch", action: "worktree", worktree: "remove" }] : []),
+      ...(git?.linked ? [{ label: tr("menuRemoveWorktree"), icon: "git-branch", action: "worktree", worktree: "remove" }] : []),
       { separator: true },
-      { label: "Move to default", icon: "folder", action: "assign", group: null, checked: !current },
-      ...groups.map((g) => ({ label: `Move to ${g.name}`, icon: "folder", action: "assign", group: g.id, checked: current === g.id })),
-      { label: "Group this space…", icon: "folder-plus", action: "new-group" },
+      { label: tr("menuMoveToDefault"), icon: "folder", action: "assign", group: null, checked: !current },
+      ...groups.map((g) => ({ label: tr("menuMoveTo", { name: g.name }), icon: "folder", action: "assign", group: g.id, checked: current === g.id })),
+      { label: tr("menuGroupThis"), icon: "folder-plus", action: "new-group" },
       { separator: true },
-      { label: "Close space", icon: "x", action: "close", danger: true },
+      { label: tr("menuCloseSpace"), icon: "x", action: "close", danger: true },
     ];
   }
 
@@ -3780,7 +4115,7 @@ export default class Spaces extends View {
   renderMenu() {
     const t = theme();
     const items = this.menuItems();
-    if (!items.length) return v_flex().size_full().p(12).bg(t.popover).child(div().text_color(t.dim).child("This group is gone."));
+    if (!items.length) return v_flex().size_full().p(12).bg(t.popover).child(div().text_color(t.dim).child(tr("groupGone")));
     if (!items[this.at] || items[this.at].separator) this.at = Math.max(0, items.findIndex((it) => !it.separator));
     const leading = (it) => div().w(16).flex_none().flex().items_center().justify_center()
       .child(it.checked
@@ -3856,14 +4191,14 @@ export default class Spaces extends View {
       .bg(t.popover)
       .text_color(t.foreground)
       .child(h_flex().items_center()
-        .child(div().flex_1().text_size(15).font_semibold().child(editing ? "Rename group" : "New group"))
+        .child(div().flex_1().text_size(15).font_semibold().child(editing ? tr("promptRenameGroup") : tr("newGroup")))
         .child(div().text_size(11).text_color(t.dim).child("Esc")))
-      .child(div().pt(14).pb(7).text_size(11.5).text_color(t.dim).child("Name"))
+      .child(div().pt(14).pb(7).text_size(11.5).text_color(t.dim).child(tr("promptName")))
       .child(Input.new(this.input).h(36).px(10).rounded(9).border_1().border_color(this.inputFocused ? t.accent : t.input).bg(t.background).text_size(12.8).text_color(t.foreground))
       .when(Boolean(problem), (el) => el.child(div().pt(6).text_size(11.5).text_color(t.dim).child(problem)))
       .child(h_flex().pt(18).gap(8).justify_end()
-        .child(button("kent-cancel", "Cancel", false, () => closeOverlay(p.overlay)))
-        .child(button("kent-save", editing ? "Rename" : "Create", true, () => this.submitPrompt(), !disabled)));
+        .child(button("kent-cancel", tr("cancel"), false, () => closeOverlay(p.overlay)))
+        .child(button("kent-save", editing ? tr("rename") : tr("create"), true, () => this.submitPrompt(), !disabled)));
   }
 
   // Only what's unusual, after the name: "herdr \u00b7 spike \u21912 \u21931". The repo or
@@ -3928,6 +4263,7 @@ export default class Spaces extends View {
       .when(tree === "└─", (el) => el.child(div().absolute().left(15).top(0).h(13).w(1).bg(t.input)))
       .when(Boolean(tree), (el) => el.child(div().absolute().left(15).top(12).w(9).h(1).bg(t.input)))
       .when(this.filterActive() && this.filterPickId === w.id, (el) => el.bg(t.selected).border_color(t.accent))
+      .when(this.navKey === `row:${w.id}`, (el) => el.border_color(t.accent))
       .when(this.pressed === w.id && this.over !== w.id, (el) => el.opacity(0.5))
       .when(this.pressed !== null && this.over === w.id && this.pressed !== w.id, (el) => el.child(
         div().absolute().left(0).right(0).h(2).bg(t.accent)
@@ -3983,7 +4319,7 @@ export default class Spaces extends View {
           .child(div().flex_initial().min_w(SIDE_MIN).truncate()
             .when(w.name.length > LONG_NAME, (el) => el.text_ellipsis_middle())
             .text_color(on ? t.foreground : t.muted).tooltip(nameTip(w)).child(w.name))
-          .child(g && !this.dense ? this.gitTail(g, tree, w.name, t) : div().flex_1())
+          .child(g && !this.dense && this.showTail !== false ? this.gitTail(g, tree, w.name, t) : div().flex_1())
           .when(w.status === "blocked" || w.status === "done", el => el.child(div().size(7).rounded(4).flex_none().bg(t[w.status]))),
       );
   }
@@ -4008,6 +4344,7 @@ export default class Spaces extends View {
 
   render() {
     if (this.actionProps?.role === "import") return this.renderImportDialog();
+    if (this.actionProps?.role === "bootstrap") return this.renderBootstrapDialog();
     if (this.actionProps?.role === "templates") return this.renderTemplates();
     if (this.switcher) return this.renderSwitcher();
     if (this.menuProps) return this.renderMenu();
@@ -4015,6 +4352,9 @@ export default class Spaces extends View {
     const t = theme();
     this.dense = compactDensity();
     this.showParked = parkedVisible();
+    this.showTail = tailVisible();
+    this.showCounts = groupCountsVisible();
+    this.showAgentsHere = agentsHereVisible();
     const collapsed = narrow();
     this.sidePx = find(layout(), "sidebar")?.size?.px ?? 268;
     const sp = spaces();
@@ -4043,6 +4383,11 @@ export default class Spaces extends View {
       if (at !== undefined) this.scroll.scroll_to_item(at);
     }
     this.filterPickId = this.filterActive() ? this.seen[this.filterAt] ?? null : null;
+    // The cursor names a thing, not a place: a fold or a reorder that moves it
+    // keeps it, and a thing that is gone takes the cursor with it.
+    if (this.navKey && !this.navItem()) this.navKey = null;
+    const undo = collapsed ? null : liveUndo();
+    const onboarding = onboardingHint(store, sp);
     const list = flat.map(([el]) => el);
     this.listItems = flat.map(([, m]) => m);
     if (this.pressed !== null && !collapsed) {
@@ -4061,7 +4406,7 @@ export default class Spaces extends View {
     }
     return v_flex().size_full().min_h(0).bg(t.chrome).text_size(13)
       .track_focus(this.handle)
-      .on_key_down((event, cx) => this.handleFilterKey(event, cx))
+      .on_key_down((event, cx) => this.handleListKey(event, cx))
       .on_mouse_up("left", (_e, cx) => {
         if (this.pressed === null) return;
         // Not over a row's or a header's own handler, or the list scrolled under a still
@@ -4088,7 +4433,7 @@ export default class Spaces extends View {
       .child(h_flex().h(31).pl(16).pr(10).items_center().justify_between().text_size(11.5).font_medium().text_color(t.dim)
         .when(collapsed, el => el.pl(0).pr(0).justify_center())
         .when(!collapsed, el => el.child(h_flex().flex_1().min_w(0).gap(8).items_center()
-          .child(div().flex_none().child("Spaces"))
+          .child(div().flex_none().child(tr("spaces")))
           .when(this.needsYou > 0, (title) => title.child(div()
             .id("kent-needs")
             .flex_none()
@@ -4103,7 +4448,7 @@ export default class Spaces extends View {
             .items_center()
             .gap(1)
             .cursor_pointer()
-            .tooltip(`${this.needsYou} agent${this.needsYou === 1 ? "" : "s"} waiting on you`)
+            .tooltip(this.needsYou === 1 ? tr("agentsWaitingOne") : tr("agentsWaiting", { n: this.needsYou }))
             .on_click((_e, cx) => {
               cx.stop_propagation();
               if (this.firstBlockedSpace) run("space.select", { id: this.firstBlockedSpace });
@@ -4111,22 +4456,30 @@ export default class Spaces extends View {
             .child("!").child(String(this.needsYou))))
           .when(this.caption != null, (title) => title.child(this.machineTag(t)))))
         .child(h_flex().gap(2).items_center()
+          .when(!collapsed && update?.bootstrapStale && update.bootstrapVersion !== shared("kent.bootstrap-dismissed"), (el) => el.child(div().id("kent-bootstrap").h(26).px(7).flex_none().flex().items_center().rounded(6)
+            .bg(t.raised).border_1().border_color(t.input).text_color(t.muted).text_size(10.5).font_medium().cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
+            .tooltip(tr("bootstrapChipTip"))
+            .on_click((_e, cx) => {
+              cx.stop_propagation();
+              openOverlay({ mod: "kent", kind: "dialog", width: 460, height: 230, props: { role: "bootstrap", version: update.bootstrapVersion } });
+            })
+            .child(tr("bootstrapChip"))))
           .when(!collapsed && showUpdate, (el) => el.child(div().id("kent-update").h(26).px(7).flex_none().flex().items_center().rounded(6)
             .bg(t.accent).text_color(t.foreground).text_size(10.5).font_semibold().cursor_pointer().hover((s) => s.opacity(0.88))
-            .tooltip(`Kent ${update.version} is out${update.notes ? ` · ${update.notes}` : ""}. Click to update.`)
+            .tooltip(tr("updateTip", { version: update.version, notes: update.notes ? ` · ${update.notes}` : "" }))
             .on_click(() => run("mod.open", { name: "kent-updater" }))
             .child(`↑ ${update.version}`)))
           .when(!collapsed, el => el.child(div().id("space-filter").size(26).flex_none().flex().items_center().justify_center().rounded(6)
             .when(this.filtering, (b) => b.bg(t.selected).text_color(t.foreground))
             .hover(s => s.bg(t.hover).text_color(t.foreground))
-            .tooltip(this.filtering ? "Close filter" : "Filter spaces")
+            .tooltip(this.filtering ? tr("closeFilter") : tr("filterSpaces"))
             .on_click((_e, cx) => { cx.stop_propagation(); this.toggleFilter(cx); })
             .child(svg("mods/workspace-chrome/search.svg").size(13))))
           .when(!collapsed, el => el.child(div().id("group-new").size(26).flex_none().flex().items_center().justify_center().rounded(6).hover(s => s.bg(t.hover).text_color(t.foreground))
-            .tooltip("New group")
+            .tooltip(tr("newGroup"))
             .on_click(() => this.openGroupPrompt(sp.find((space) => space.active)?.machine ?? null)).child(svg("mods/workspace-chrome/folder-plus.svg").size(13))))
           .child(div().id("space-new").size(26).flex_none().flex().items_center().justify_center().rounded(6).hover(s => s.bg(t.hover).text_color(t.foreground))
-            .tooltip(this.creatingFor(sp.find((space) => space.active)?.machine ?? null) ? "Creating a space…" : "New space")
+            .tooltip(this.creatingFor(sp.find((space) => space.active)?.machine ?? null) ? tr("creatingSpace") : tr("newSpace"))
             .on_click((_e, cx) => { cx.stop_propagation(); this.newSpaceHere(cx); })
             .child(this.creatingFor(sp.find((space) => space.active)?.machine ?? null)
               ? svg("mods/workspace-chrome/spinner.svg").size(14).flex_none().text_color(t.working).spin(900)
@@ -4156,6 +4509,55 @@ export default class Spaces extends View {
         .text_size(11)
         .text_color(t.blocked)
         .child(this.notice.text)))
+      .when(Boolean(undo), (el) => el.child(h_flex()
+        .id("kent-undo-row")
+        .mx(8)
+        .mb(4)
+        .px(8)
+        .py(4)
+        .gap(8)
+        .items_center()
+        .rounded(6)
+        .bg(t.raised)
+        .border_1()
+        .border_color(t.input)
+        .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.muted).child(undo.text))
+        .child(div().id("kent-undo").flex_none().px(6).py(2).rounded(4).text_size(11).font_medium()
+          .text_color(t.accent).cursor_pointer().hover((s) => s.bg(t.hover))
+          .tooltip(tr("undoTip"))
+          .on_click((_e, cx) => { cx.stop_propagation(); takeUndo(); cx.notify(); })
+          .child(tr("undo")))
+        .child(div().id("kent-undo-dismiss").flex_none().size(16).flex().items_center().justify_center().rounded(4)
+          .text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .tooltip(tr("dismiss"))
+          .on_click((_e, cx) => { cx.stop_propagation(); dismissUndo(); cx.notify(); })
+          .child(svg("mods/workspace-chrome/x.svg").size(8)))))
+      .when(!collapsed && onboarding, (el) => el.child(v_flex()
+        .id("kent-onboarding")
+        .mx(8)
+        .mb(6)
+        .p(9)
+        .gap(7)
+        .rounded(8)
+        .bg(t.raised)
+        .border_1()
+        .border_color(t.input)
+        .child(h_flex().items_center().justify_between().gap(6)
+          .child(div().min_w(0).truncate().text_size(11.5).font_semibold().text_color(t.foreground).child(tr("onboardTitle")))
+          .child(div().id("kent-onboarding-dismiss").flex_none().size(16).flex().items_center().justify_center().rounded(4)
+            .text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
+            .tooltip(tr("dontShowAgain"))
+            .on_click((_e, cx) => { cx.stop_propagation(); setShared(ONBOARD_KEY, 1); cx.notify(); })
+            .child(svg("mods/workspace-chrome/x.svg").size(8))))
+        .child(div().text_size(11).text_color(t.muted).child(tr("onboardBody")))
+        .child(h_flex()
+          .child(div().id("kent-onboarding-new").px(8).py(3).rounded(5).bg(t.accent).text_color(t.foreground).text_size(11).font_medium()
+            .cursor_pointer().hover((s) => s.opacity(0.88))
+            .on_click((_e, cx) => {
+              cx.stop_propagation();
+              this.openGroupPrompt(sp.find((space) => space.active)?.machine ?? null);
+            })
+            .child(tr("newGroup"))))))
       .child(v_flex().flex_1().min_h(0).px(collapsed ? 0 : 8).pb(14).overflow_y_scrollbar().mode("hover").track_scroll(this.scroll)
         // A block above (another mod's) growing, or the window resizing, shrinks this list and can push the active space out.
         // Only a height change counts: a hover scrollbar also reports a width change, and revealing the active row on that

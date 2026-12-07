@@ -30,8 +30,8 @@ async function load() {
   return coreContext;
 }
 
-function makeManifest(core, files) {
-  return {
+function makeManifest(core, files, bootstrap = null) {
+  const manifest = {
     version: "1.0.0",
     channel: "stable",
     minHerdr: "0.1.18",
@@ -43,6 +43,17 @@ function makeManifest(core, files) {
     })),
     deleted: [],
   };
+  if (bootstrap) {
+    manifest.bootstrap = {
+      version: bootstrap.version,
+      files: Object.entries(bootstrap.files).map(([file, content]) => ({
+        path: file,
+        sha256: core.sha256Hex(content),
+        size: core.utf8Length(content),
+      })),
+    };
+  }
+  return manifest;
 }
 
 function realExec(command, args, options = {}) {
@@ -53,11 +64,22 @@ function realExec(command, args, options = {}) {
   });
 }
 
-async function harness({ manifestFiles, oldFiles, failCheck = false, failWritePath = null, realCheck = false, blockRaw = false }) {
+async function harness({
+  manifestFiles,
+  oldFiles,
+  bootstrapFiles = null,
+  bootstrapVersion = "1.0.0",
+  localManifest = null,
+  failCheck = false,
+  failWritePath = null,
+  realCheck = false,
+  blockRaw = false,
+}) {
   const home = await fs.mkdtemp(path.join(os.tmpdir(), "kent-update-test-"));
   const core = await load();
-  const manifest = makeManifest(core, manifestFiles);
+  const manifest = makeManifest(core, manifestFiles, bootstrapFiles ? { version: bootstrapVersion, files: bootstrapFiles } : null);
   const manifestText = JSON.stringify(manifest, null, 2) + "\n";
+  const served = { ...manifestFiles, ...(bootstrapFiles ?? {}) };
   const shared = {};
   const writes = [];
   let checking = failCheck;
@@ -85,8 +107,8 @@ async function harness({ manifestFiles, oldFiles, failCheck = false, failWritePa
       if (relative === "manifest.json") {
         return { ok: true, status: 200, text: async () => manifestText, json: async () => manifest };
       }
-      if (Object.prototype.hasOwnProperty.call(manifestFiles, relative)) {
-        return { ok: true, status: 200, text: async () => manifestFiles[relative], json: async () => null };
+      if (Object.prototype.hasOwnProperty.call(served, relative)) {
+        return { ok: true, status: 200, text: async () => served[relative], json: async () => null };
       }
       return { ok: false, status: 404, text: async () => "", json: async () => null };
     }
@@ -102,8 +124,8 @@ async function harness({ manifestFiles, oldFiles, failCheck = false, failWritePa
     const marker = `/${REF}/`;
     const at = url.indexOf(marker);
     const relative = at >= 0 ? url.slice(at + marker.length).split("?")[0] : "";
-    if (Object.prototype.hasOwnProperty.call(manifestFiles, relative)) {
-      return { ok: true, status: 200, text: async () => manifestFiles[relative] };
+    if (Object.prototype.hasOwnProperty.call(served, relative)) {
+      return { ok: true, status: 200, text: async () => served[relative] };
     }
     return { ok: false, status: 404, text: async () => "", json: async () => null };
   };
@@ -121,7 +143,7 @@ async function harness({ manifestFiles, oldFiles, failCheck = false, failWritePa
     await fs.mkdir(path.dirname(target), { recursive: true });
     await fs.writeFile(target, content);
   }
-  const oldLocal = JSON.stringify({ version: "0.9.0", files: [], deleted: [] }, null, 2) + "\n";
+  const oldLocal = JSON.stringify(localManifest ?? { version: "0.9.0", files: [], deleted: [] }, null, 2) + "\n";
   await fs.writeFile(path.join(home, "kent-version.json"), oldLocal);
 
   // Mirror the mod shell's fs/promises subset, not Node's: it has exists() but
@@ -154,6 +176,8 @@ async function harness({ manifestFiles, oldFiles, failCheck = false, failWritePa
     canonicalText: core.canonicalText,
     compareVersions: core.compareVersions,
     managedPath: core.managedPath,
+    bootstrapPath: core.bootstrapPath,
+    validVersion: core.validVersion,
     sha256Hex: core.sha256Hex,
     utf8Length: core.utf8Length,
     validateManifest: core.validateManifest,
@@ -256,6 +280,7 @@ async function testRealStaging() {
     "mods/kent/icon-chip.js",
     "mods/kent/icon-metrics.js",
     "mods/kent/update-check.js",
+    "mods/kent/strings.js",
     "mods/kent-agents/main.js",
     "mods/kent-agents/mod.json",
     "mods/kent-agents/icon-chip.js",
@@ -384,8 +409,123 @@ async function testApiFallback() {
   }
 }
 
+function bootstrapFixture() {
+  const oldFiles = {
+    "layouts/kent.json": "{\"old\":true}\n",
+    "mods/kent/main.js": "// old kent\n",
+    "mods/kent/mod.json": "{}\n",
+    "mods/kent-agents/main.js": "// old agents\n",
+    "mods/kent-updater/main.js": "// old updater\n",
+    "mods/kent-updater/mod.json": "{}\n",
+    "mods/kent-updater/core.js": "// old core\n",
+    "mods/kent-updater/updater.js": "// old engine\n",
+  };
+  const manifestFiles = {
+    "layouts/kent.json": "{\"new\":true}\n",
+    "mods/kent/main.js": "// new kent\n",
+    "mods/kent/mod.json": "{}\n",
+    "mods/kent-agents/main.js": "// new agents\n",
+  };
+  const bootstrapFiles = {
+    "mods/kent-updater/main.js": "// new updater\n",
+    "mods/kent-updater/mod.json": "{\"new\":true}\n",
+    "mods/kent-updater/core.js": "// new core\n",
+    "mods/kent-updater/updater.js": "// new engine\n",
+  };
+  return { oldFiles, manifestFiles, bootstrapFiles };
+}
+
+async function testBootstrapValidation() {
+  const core = await load();
+  assert.strictEqual(core.bootstrapPath("mods/kent-updater/main.js"), true);
+  assert.strictEqual(core.bootstrapPath("mods/kent-updater/nested/core.js"), false);
+  assert.strictEqual(core.bootstrapPath("mods/kent/main.js"), false);
+  assert.strictEqual(core.validateBootstrap({ version: "1.0.0", files: [] }).length, 0, "an absent section is not a problem");
+  const base = { version: "1.0.0", files: [{ path: "mods/kent/main.js", sha256: "a".repeat(64), size: 1 }] };
+  assert.ok(core.validateManifest({
+    ...base,
+    bootstrap: { version: "1.0.0", files: [{ path: "mods/kent/main.js", sha256: "a".repeat(64), size: 1 }] },
+  }).some((line) => line.includes("not a Kent bootstrap file")), "a bootstrap entry may not reach outside kent-updater");
+  assert.ok(core.validateManifest({
+    ...base,
+    bootstrap: { version: "not-semver", files: [{ path: "mods/kent-updater/main.js", sha256: "a".repeat(64), size: 1 }] },
+  }).some((line) => line.includes("bootstrap.version is not semver")));
+}
+
+async function testBootstrapSelfUpdate() {
+  const { oldFiles, manifestFiles, bootstrapFiles } = bootstrapFixture();
+  const h = await harness({ manifestFiles, oldFiles, bootstrapFiles, bootstrapVersion: "1.2.0" });
+  try {
+    const remote = await h.context.fetchRemoteManifest();
+    const { info } = await h.context.checkForUpdate();
+    assert.strictEqual(info.bootstrapVersion, "1.2.0");
+    assert.strictEqual(info.bootstrapUpdate, true, "a newer bootstrap is announced before the install");
+    const result = await h.context.installUpdate(remote, () => {});
+    assert.strictEqual(result.bootstrap, "1.2.0");
+    for (const [relative, content] of Object.entries(bootstrapFiles)) {
+      assert.strictEqual(await fs.readFile(path.join(h.home, relative), "utf8"), content, `${relative} installed`);
+    }
+    const backup = h.shared["kent.last-install"].backupDir;
+    assert.strictEqual(await fs.readFile(path.join(backup, "mods/kent-updater/main.js"), "utf8"), "// old updater\n");
+    const layoutWrite = h.writes.findIndex((file) => file.endsWith("layouts/kent.json"));
+    const bootstrapWrite = h.writes.findIndex((file) => file.endsWith("mods/kent-updater/updater.js"));
+    assert.ok(layoutWrite >= 0 && bootstrapWrite > layoutWrite, "the bootstrap is written after the files it repairs");
+    assert.ok(h.writes[h.writes.length - 1].endsWith("kent-version.json"), "version marker must still be written last");
+    const local = JSON.parse(await fs.readFile(path.join(h.home, "kent-version.json"), "utf8"));
+    assert.strictEqual(local.bootstrap.version, "1.2.0", "the installed marker records the new bootstrap");
+  } finally {
+    await h.cleanup();
+  }
+}
+
+async function testBootstrapSkippedWhenCurrent() {
+  const { oldFiles, manifestFiles, bootstrapFiles } = bootstrapFixture();
+  const h = await harness({
+    manifestFiles,
+    oldFiles,
+    bootstrapFiles,
+    bootstrapVersion: "1.2.0",
+    localManifest: { version: "0.9.0", files: [], deleted: [], bootstrap: { version: "1.2.0", files: [] } },
+  });
+  try {
+    const remote = await h.context.fetchRemoteManifest();
+    const { info } = await h.context.checkForUpdate();
+    assert.strictEqual(info.bootstrapUpdate, false);
+    const result = await h.context.installUpdate(remote, () => {});
+    assert.strictEqual(result.bootstrap, null);
+    for (const [relative, content] of Object.entries(oldFiles)) {
+      if (!relative.startsWith("mods/kent-updater/")) continue;
+      assert.strictEqual(await fs.readFile(path.join(h.home, relative), "utf8"), content, `${relative} left alone`);
+    }
+  } finally {
+    await h.cleanup();
+  }
+}
+
+async function testBootstrapRollback() {
+  const { oldFiles, manifestFiles, bootstrapFiles } = bootstrapFixture();
+  const h = await harness({
+    manifestFiles,
+    oldFiles,
+    bootstrapFiles,
+    bootstrapVersion: "1.2.0",
+    failWritePath: "mods/kent-updater/updater.js",
+  });
+  try {
+    const remote = await h.context.fetchRemoteManifest();
+    await assert.rejects(() => h.context.installUpdate(remote, () => {}), /rolled back/);
+    assert.strictEqual(await fs.readFile(path.join(h.home, "mods/kent-updater/main.js"), "utf8"), "// old updater\n");
+    assert.strictEqual(await fs.readFile(path.join(h.home, "mods/kent-updater/core.js"), "utf8"), "// old core\n");
+    assert.strictEqual(await fs.readFile(path.join(h.home, "mods/kent/main.js"), "utf8"), "// old kent\n");
+    assert.strictEqual(JSON.parse(await fs.readFile(path.join(h.home, "kent-version.json"), "utf8")).version, "0.9.0");
+  } finally {
+    await h.cleanup();
+  }
+}
+
 (async () => {
   await testCore();
+  await testBootstrapValidation();
   await testInstallSuccess();
   await testApiFallback();
   await testHashMismatch();
@@ -395,6 +535,9 @@ async function testApiFallback() {
   await testRollback();
   await testDeletedFiles();
   await testRollbackRemovesNewFiles();
+  await testBootstrapSelfUpdate();
+  await testBootstrapSkippedWhenCurrent();
+  await testBootstrapRollback();
   if (childProcess.spawnSync("herdr-app", ["--version"]).status === 0) {
     await testRealStaging();
   } else {

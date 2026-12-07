@@ -21,6 +21,7 @@
     "ctrl-8": "kent.select8",
     "ctrl-9": "kent.select9",
     "ctrl-shift-pagedown": "kent.next",
-    "ctrl-shift-pageup": "kent.prev"
+    "ctrl-shift-pageup": "kent.prev",
+    "ctrl-shift-l": "kent.focus-list"
   }
 }

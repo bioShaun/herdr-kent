@@ -20,6 +20,7 @@ from pathlib import Path
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -72,6 +73,27 @@ def check_version_helpers():
     if blocks[0][1] != blocks[1][1]:
         return ["shared version helpers: core.js and update-check.js differ; copy the marked block from mods/kent-updater/core.js"]
     return []
+
+
+def check_strings():
+    """Every key in the English table must exist in the Chinese one, and vice versa."""
+    path = ROOT / "mods" / "kent" / "strings.js"
+    if not path.exists():
+        return ["mods/kent/strings.js: missing"]
+    text = path.read_text(encoding="utf-8")
+    tables = {}
+    for name in ("EN", "ZH"):
+        start = text.find(f"const {name} = {{")
+        end = text.find("\n};", start)
+        if start == -1 or end == -1:
+            return [f"strings.js: no {name} table"]
+        tables[name] = set(re.findall(r"^  (\w+):", text[start:end], re.MULTILINE))
+    problems = []
+    for name in ("EN", "ZH"):
+        missing = sorted(tables["EN" if name == "ZH" else "ZH"] - tables[name])
+        if missing:
+            problems.append(f"strings.js: {name} is missing {', '.join(missing)}")
+    return problems
 
 
 def check_pairs():
@@ -176,7 +198,7 @@ def main():
     if args.sync:
         return sync()
 
-    problems = check_pairs() + check_json() + check_manifest() + check_version_helpers()
+    problems = check_pairs() + check_json() + check_manifest() + check_version_helpers() + check_strings()
     if not args.no_herdr:
         problems += check_mods()
     if problems:

@@ -11,6 +11,7 @@ const childProcess = require('child_process');
 
 const ROOT = path.resolve(__dirname, '..');
 const MAIN = path.join(ROOT, 'mods', 'kent', 'main.js');
+const STRINGS = path.join(ROOT, 'mods', 'kent', 'strings.js');
 const STORE = 'kent.groups.v1';
 const MIGRATED_KEY = 'kent.groups.sync.migrated';
 const PENDING_KEY = 'kent.groups.pending.v1';
@@ -19,10 +20,12 @@ const PROJECTS_KEY = 'kent.projects.v1';
 
 function loadKent({ sharedData = {}, storage = {}, spacesList = [], machineList = [], agentsList = [], execImpl = null, runImpl = null, platform = null } = {}) {
   const hostCalls = { badge: [], title: [] };
-  let source = fs.readFileSync(MAIN, 'utf8');
-  source = source.replace(/^import .*;\n/gm, '');
-  source = source.replace(/export function /g, 'function ');
-  source = source.replace(/export default class /, 'class ');
+  const strip = (text) => text
+    .replace(/^import .*;\n/gm, '')
+    .replace(/export function /g, 'function ')
+    .replace(/export default class /, 'class ');
+  // strings.js first: main.js calls tr() at module level through its table.
+  let source = `${strip(fs.readFileSync(STRINGS, 'utf8'))}\n${strip(fs.readFileSync(MAIN, 'utf8'))}`;
   source += `\nglobalThis.__kent = {
     bareSpaceId, clientSpaceId, emptyMachineData, normalizeMachineData,
     readLegacyShared, legacyMachineData, mergeLegacyData, machineStore,
@@ -30,11 +33,13 @@ function loadKent({ sharedData = {}, storage = {}, spacesList = [], machineList 
     enqueueGroupOp, restorePendingGroupOps, coreRpc, docGet, docSet,
     rebuildOptimistic, adoptRemote, processGroupOp, pruneMachineData,
     pendingGroupOps, clearPendingGroupOp, startGroupSync, stopGroupSync, groupSync, Spaces,
-    readProjects, projectEntries, rememberProject, forgetProject, projectKeyOf, normPath,
+    readProjects, projectEntries, rememberProject, forgetProject, forgetProjectWithUndo, projectKeyOf, normPath,
+    offerUndo, takeUndo, dismissUndo, liveUndo, onboardingHint,
     agentMachine, agentsOnMachine, firstAgentOnMachine, parkedMachineNames,
     rememberTemporaryMachines, isTemporaryMachine, parseGroupDocEvent, eventsLookUnsupported,
     waitGroupDocEvent, refreshGroupDocs, defaultGroupFor, startGroupDocEvents,
     fuzzyScore, fuzzyBest, portableGroupExport, validateGroupImport, importedSpaceMatch, validProjectTemplates,
+    lang, setLang, tr,
   };`;
 
   const localStorage = {
@@ -515,6 +520,211 @@ async function testDefaultGroupFoldedShapes() {
   assert.equal(kent.defaultGroupFor(null, kent.readStore()).folded, true, 'aggregate map shape');
   assert.equal(kent.defaultGroupFor('vps', kent.machineStore('vps').data).folded, false, 'unfolded machine, boolean shape');
   assert.equal(kent.defaultGroupFor('vps', kent.readStore()).folded, false, 'unfolded machine, map shape');
+}
+
+// The three destructive changes Kent offers to take back: a deleted group comes
+// back in its place with its members in order, a forgotten Parked folder returns
+// with its own timestamp, and a replacing import restores the whole document.
+// The offer itself expires and can only be taken once.
+async function testUndoDestructiveChanges() {
+  const core = fakeCore();
+  const spacesList = [
+    { id: 's1', machine: null, folder: '/work/one', name: 'One', active: true },
+    { id: 's2', machine: null, folder: '/work/two', name: 'Two', active: false },
+  ];
+  const { kent } = loadKent({ machineList: [], spacesList, execImpl: core.exec });
+  const methods = kent.Spaces.prototype;
+  const ctx = { machineOfGroup: methods.machineOfGroup, deleteGroup: methods.deleteGroup, applyImport: methods.applyImport };
+  const drain = async () => {
+    const st = kent.machineStore(null);
+    while (st.queue.length) await kent.processGroupOp(st, st.queue.shift());
+  };
+  const shape = () => {
+    const data = kent.machineStore(null).data;
+    return { groups: data.groups.map((g) => g.id), in: data.in, projects: data.projects.map((p) => p.folder) };
+  };
+
+  kent.enqueueGroupOp(null, { type: 'create', id: 'g1', name: 'One' }, { label: 'create' });
+  kent.enqueueGroupOp(null, { type: 'create', id: 'g2', name: 'Two' }, { label: 'create' });
+  kent.enqueueGroupOp(null, { type: 'assign', space: 's1', targetGroup: 'g1' }, { label: 'assign' });
+  kent.enqueueGroupOp(null, { type: 'assign', space: 's2', targetGroup: 'g1' }, { label: 'assign' });
+  await drain();
+
+  // A deleted group.
+  ctx.deleteGroup('g1');
+  await drain();
+  assert.deepEqual(shape().groups, ['g2'], 'the group is gone');
+  assert.ok(kent.liveUndo(), 'a delete offers a way back');
+  kent.takeUndo();
+  await drain();
+  assert.deepEqual(shape().groups, ['g1', 'g2'], 'the group comes back where it was');
+  assert.deepEqual(shape().in.g1, ['s1', 's2'], 'its members come back in order');
+  assert.equal(kent.liveUndo(), null, 'taking the offer consumes it');
+
+  // A forgotten Parked folder keeps its own place in the drawer. The clock is
+  // pinned so the two entries have a defined order to return to.
+  const realNow = Date.now;
+  let clock = 1000;
+  Date.now = () => clock;
+  try {
+    kent.rememberProject({ machine: null, folder: '/work/one', name: 'One', named: true, group: 'g1' });
+    clock = 2000;
+    kent.rememberProject({ machine: null, folder: '/work/two', name: 'Two', named: true, group: 'g2' });
+  } finally {
+    Date.now = realNow;
+  }
+  await drain();
+  assert.deepEqual(shape().projects, ['/work/two', '/work/one'], 'newest first');
+  const entry = kent.projectEntries(null).find((p) => p.folder === '/work/one');
+  assert.equal(kent.forgetProjectWithUndo(null, entry), true);
+  await drain();
+  assert.deepEqual(shape().projects, ['/work/two']);
+  kent.takeUndo();
+  await drain();
+  assert.deepEqual(shape().projects, ['/work/two', '/work/one'], 'the forgotten folder returns to its own place');
+  assert.equal(kent.projectEntries(null).find((p) => p.folder === '/work/one')?.group, 'g1', 'and to its own group');
+
+  // A replacing import.
+  const before = shape();
+  ctx.applyImport({ groups: [{ id: 'h1', name: 'Imported', folded: false }], in: { h1: [] }, defaultFolded: true, projects: [] }, null, true);
+  await drain();
+  assert.deepEqual(shape().groups, ['h1'], 'the import replaced everything');
+  kent.takeUndo();
+  await drain();
+  assert.deepEqual(shape(), before, 'the whole document is back');
+
+  // An offer that is not taken goes away on its own.
+  ctx.deleteGroup('g2');
+  await drain();
+  assert.ok(kent.liveUndo());
+  const laterNow = Date.now;
+  try {
+    Date.now = () => laterNow() + 60000;
+    assert.equal(kent.liveUndo(), null, 'an old offer is not offered');
+  } finally {
+    Date.now = laterNow;
+  }
+  kent.dismissUndo();
+  assert.equal(kent.liveUndo(), null);
+}
+
+async function testStrings() {
+  const { kent } = loadKent({});
+  assert.equal(kent.lang(), 'en', 'English is the default');
+  assert.equal(kent.tr('spaces'), 'Spaces');
+  assert.equal(kent.tr('agentsWaiting', { n: 3 }), '3 agents waiting on you');
+  assert.equal(kent.tr('menuMoveTo', { name: 'work' }), 'Move to work');
+  assert.equal(kent.tr('noSuchKey'), 'noSuchKey', 'an unknown key shows itself rather than nothing');
+  assert.equal(kent.tr('menuMoveTo'), 'Move to {name}', 'a missing parameter leaves its placeholder');
+
+  assert.equal(kent.setLang('zh'), 'zh', 'the language switches');
+  assert.equal(kent.tr('spaces'), '空间');
+  assert.equal(kent.tr('agentsWaiting', { n: 3 }), '3 个 agent 在等你');
+  assert.equal(kent.tr('menuMoveTo', { name: 'work' }), '移到 work');
+  assert.equal(kent.tr('noSuchKey'), 'noSuchKey');
+
+  kent.setLang('fr');
+  assert.equal(kent.lang(), 'en', 'an unsupported language falls back to English');
+}
+
+async function testOnboardingHint() {
+  const spacesList = [
+    { id: 's1', machine: null, folder: '/work/one', name: 'One', active: true },
+    { id: 's2', machine: null, folder: '/work/two', name: 'Two', active: false },
+    { id: 's3', machine: null, folder: '/work/three', name: 'Three', active: false },
+  ];
+  const first = loadKent({ spacesList });
+  assert.equal(first.kent.onboardingHint({ groups: [] }, spacesList), true, 'an ungrouped list of several spaces is told how');
+  assert.equal(first.kent.onboardingHint({ groups: [] }, spacesList.slice(0, 2)), false, 'a list too short to group says nothing');
+  assert.equal(first.kent.onboardingHint({ groups: [{ id: 'g1' }] }, spacesList), false, 'a grouped list needs no hint');
+  assert.equal(first.sharedData['kent.onboarding-dismissed'], 1, 'and never asks again once a group exists');
+  assert.equal(first.kent.onboardingHint({ groups: [] }, spacesList), false, 'even after the last group is deleted');
+
+  const dismissed = loadKent({ spacesList, sharedData: { 'kent.onboarding-dismissed': 1 } });
+  assert.equal(dismissed.kent.onboardingHint({ groups: [] }, spacesList), false, 'a dismissed hint stays dismissed');
+}
+
+async function testKeyboardNavigation() {
+  const core = fakeCore();
+  const spacesList = [
+    { id: 's1', machine: null, folder: '/work/one', name: 'One', active: true },
+    { id: 's2', machine: null, folder: '/work/two', name: 'Two', active: false },
+  ];
+  const runCalls = [];
+  const { kent } = loadKent({ spacesList, execImpl: core.exec, runImpl: (cmd, args) => runCalls.push([cmd, args]) });
+  const methods = kent.Spaces.prototype;
+  const cx = { notify() {}, stop_propagation() {} };
+  const ctx = Object.assign(Object.create(methods), {
+    navKey: null,
+    activeAt: 2,
+    listItems: [
+      { machineHead: true, machine: null, h: 26 },
+      { groupHead: true, group: 'g1', machine: null, h: 30 },
+      { id: 's1', group: 'g1', machine: null, h: 28 },
+      { id: 's2', group: 'g1', machine: null, h: 28 },
+      { parkedHead: true, machine: null, h: 30 },
+      { machine: null, h: 28 }, // a row nothing can be done with
+    ],
+    scroll: { scroll_to_item() {} },
+    folded: new Set(),
+    parkedFolded: new Set(),
+  });
+  const drain = async () => {
+    const st = kent.machineStore(null);
+    while (st.queue.length) await kent.processGroupOp(st, st.queue.shift());
+  };
+  kent.enqueueGroupOp(null, { type: 'create', id: 'g1', name: 'One' }, { label: 'create' });
+  kent.enqueueGroupOp(null, { type: 'create', id: 'g2', name: 'Two' }, { label: 'create' });
+  await drain();
+
+  // The cursor appears on the active row, then walks the drawn list and stops at its ends.
+  assert.equal(ctx.navMove(1, cx), true);
+  assert.equal(ctx.navKey, 'row:s1', 'the first press lands on the active row');
+  ctx.navMove(1, cx);
+  assert.equal(ctx.navKey, 'row:s2');
+  ctx.navMove(1, cx);
+  assert.equal(ctx.navKey, 'parked-head:', 'a row nothing can be done with is stepped over');
+  assert.equal(ctx.navMove(1, cx), false, 'and the list ends there');
+  ctx.navMove(-1, cx);
+  ctx.navMove(-1, cx);
+  ctx.navMove(-1, cx);
+  assert.equal(ctx.navKey, 'group::g1');
+
+  // Enter opens a row; on a header it folds.
+  ctx.navMove(1, cx);
+  ctx.navActivate(cx);
+  assert.deepEqual(runCalls.at(-1), ['space.select', { id: 's1' }]);
+  ctx.navFold(-1, cx);
+  assert.equal(ctx.navKey, 'group::g1', 'a row goes up to its own group');
+  ctx.navFold(-1, cx);
+  await drain();
+  assert.equal(kent.machineStore(null).data.groups.find((g) => g.id === 'g1').folded, true, 'left folds');
+  ctx.navFold(1, cx);
+  await drain();
+  assert.equal(kent.machineStore(null).data.groups.find((g) => g.id === 'g1').folded, false, 'right unfolds');
+
+  // Shift-arrows move a group past its neighbour and stop at the ends.
+  ctx.navShift(1, cx);
+  await drain();
+  assert.deepEqual(kent.machineStore(null).data.groups.map((g) => g.id), ['g2', 'g1']);
+  ctx.navShift(1, cx);
+  await drain();
+  assert.deepEqual(kent.machineStore(null).data.groups.map((g) => g.id), ['g2', 'g1'], 'the last group stays last');
+
+  // Escape takes the cursor off, and a thing that is gone takes it with it.
+  assert.equal(ctx.handleListKey({ key: 'escape', modifiers: {} }, cx), true);
+  assert.equal(ctx.navKey, null);
+  ctx.navMove(1, cx);
+  ctx.listItems = ctx.listItems.filter((m) => m.id !== 's1');
+  assert.equal(ctx.navItem(), null);
+  assert.equal(ctx.handleListKey({ key: 'down', modifiers: {} }, cx), true);
+  assert.equal(ctx.navKey, 'row:s2', 'the cursor falls back to the next thing it can name');
+
+  // A filtering list keeps its own arrow keys.
+  ctx.filtering = true;
+  ctx.filterText = 'one';
+  assert.equal(ctx.handleListKey({ key: 'down', modifiers: {} }, cx), true);
+  assert.equal(ctx.navKey, 'row:s2', 'the filter keeps the arrows');
 }
 
 // The creation worker: folded targets unfold, plain double-clicks are dropped,
@@ -1294,6 +1504,10 @@ async function testWaitGroupDocEventStopsProducer() {
   await testRefreshQueuedWhenEventArrivesDuringPoll();
   await testFoldRenameDeleteIntents();
   await testDefaultGroupFoldedShapes();
+  await testUndoDestructiveChanges();
+  await testOnboardingHint();
+  testStrings();
+  await testKeyboardNavigation();
   await testSpaceCreationPaths();
   await testUnavailableStaysQueued();
   console.log('group sync harness checks passed');

@@ -26,6 +26,11 @@ Kent 是一个适合同时打开很多 spaces 的 Herdr layout。它保留 Herdr
 - 关闭当前 space 后，Kent 会选中列表里它上面最近的一行，而不是 Herdr 自己挑的下一个。关闭的 space 会在所属机器列表底部留下 **Parked** 抽屉：记住文件夹、名称和原分组；点一行会用该文件夹重新打开 space，点 `×` 可以忘掉。文件夹已经开着时不会重复出现。
 - 机器折叠/重连、git 信息和窄栏编号来自 Herdr 自带的 `spaces` mod。worktree 嵌套在 `default` 组沿用 Herdr 规则；在命名组里由 Kent 自己画树线，只有当 worktree 紧接在其 main checkout 之后时才会嵌套。worktree 行用一条安静的竖线/转角线连接，而不是文字符号，既保留 family 关系，也不把图标挤出这一行。
 - 很窄的侧栏下仍然支持紧凑的编号 rail 模式。编号就是该行在列表里的位置，可选快捷键 `ctrl-1` … `ctrl-9` 按这个编号选择。
+- 不可逆的操作可以在几秒内撤销：删除分组、忘掉一个 Parked 文件夹、替换本机分组，都会在标题下方留下一条带 **Undo** 和 **Dismiss** 的提示。`ctrl-z` 同样可以撤销，提示 8 秒后自动消失，撤销本身也走和原操作相同的同步流程。
+- 第一次遇到“机器上有好几个 space、却一个分组都没有”时，侧栏会显示一张简短说明卡片，讲清楚怎么分组，并带一个直接打开新建分组对话框的按钮。只要建出任何分组或手动关掉它，这张卡片就永久退休，之后删掉最后一个分组也不会再出现。
+- layout 的 options 在原有的密度和 Parked 开关之外，新增 **Show repo and branch**、**Show group counts** 和 **Show agents on empty machines**，不用改 layout 就能把侧栏收窄。
+- 列表可以完全用键盘走：**Walk the spaces list with the keyboard**（或 `ctrl-shift-l`）会把光标放到当前 space 上；`↑`/`↓` 移动，`Enter` 打开或折叠光标所在项，`←`/`→` 折叠/展开（在行上按 `←` 会回到它所属的分组标题），`shift-↑`/`↓` 把光标下的行或分组挪过邻居，`Esc` 取消光标。光标跟的是“东西”而不是下标，所以折叠或排序之后不会丢。
+- 侧栏里出现的每一个词都来自同一张表，有英文和中文两份。命令面板的 **Switch Kent's language (English / 中文)** 可以切换，选择会共享给所有窗口；翻译里缺某个 key 时会退回英文，而不是显示原始 key。
 
 ## 安装
 
@@ -51,7 +56,7 @@ scripts/install.sh
 ```sh
 cp layouts/kent.json layouts/kent.svg ~/.config/herdr-app/layouts/
 mkdir -p ~/.config/herdr-app/mods/kent ~/.config/herdr-app/mods/kent-agents ~/.config/herdr-app/mods/kent-updater
-cp mods/kent/main.js mods/kent/mod.json mods/kent/icon-chip.js mods/kent/icon-metrics.js mods/kent/update-check.js ~/.config/herdr-app/mods/kent/
+cp mods/kent/main.js mods/kent/mod.json mods/kent/icon-chip.js mods/kent/icon-metrics.js mods/kent/update-check.js mods/kent/strings.js ~/.config/herdr-app/mods/kent/
 cp mods/kent-agents/main.js mods/kent-agents/mod.json mods/kent-agents/icon-chip.js mods/kent-agents/icon-metrics.js ~/.config/herdr-app/mods/kent-agents/
 cp mods/kent-updater/main.js mods/kent-updater/mod.json mods/kent-updater/core.js mods/kent-updater/updater.js ~/.config/herdr-app/mods/kent-updater/
 cp manifest.json ~/.config/herdr-app/kent-version.json
@@ -80,7 +85,8 @@ Herdr 把共享 layout 当成普通文件复制，不会自动更新，所以 Ke
 - **检查。** `mods/kent-updater` 在启动时、之后每 6 小时读取本仓库 `main` 分支上的 `manifest.json`。有新版本时，`Spaces` 旁边出现紫色的 `↑ 1.2.3` 小标签，同时弹通知，命令面板里也有 **Check for Kent updates**。
 - **安装。** 点 **Update now** 后，它按 manifest 逐个下载文件，校验 SHA-256 和大小，把 mod 文件放进一个临时 Herdr home 里跑 `herdr-app check`，通过后才备份现有文件到 `<herdr-home>/kent-backup-<时间>/`，再写入。任何一步失败都会回滚已写入的文件；`kent-version.json` 最后才写，所以中途中断不会谎称“已经是最新”。
 - **卡住时。** 安装过程中可以点 **Cancel**（或按 `Esc`），它会在下一个检查点停下，已安装版本保持不变。某个阶段长时间没有进展（普通阶段 30 秒，staged mod 检查 75 秒）时，窗口会标记为 stalled 并把按钮还给你，不会无限等待。如果窗口本身卡死，用 `herdr-app do mod.open --name kent-updater` 把它关掉；`herdr-app do kent-updater.install` 和 `herdr-app do kent-updater.cancel` 可以从命令行驱动同一个安装流程。
-- **范围。** 只覆盖 `layouts/kent.json`、`layouts/kent.svg`、`mods/kent` 和 `mods/kent-agents`。`mods/kent-updater` 是引导器，永远不参与更新；`keys.json`、其他 layout 和其他 mod 都不动。你对手改过的这些文件的修改会被覆盖：请把改动留在 clone（`herdr-app do layout.clone '{"name":"kent","as":"my-kent"}'`）或 fork 里。
+- **范围。** 只覆盖 `layouts/kent.json`、`layouts/kent.svg`、`mods/kent` 和 `mods/kent-agents`。`mods/kent-updater` 是引导器，不在这份列表里，所以一个坏掉的 Kent 版本不会连累负责修它的更新器；`keys.json`、其他 layout 和其他 mod 都不动。你对手改过的这些文件的修改会被覆盖：请把改动留在 clone（`herdr-app do layout.clone '{"name":"kent","as":"my-kent"}'`）或 fork 里。
+- **更新器自己。** 更新器自己的文件走 manifest 的 `bootstrap` 段，并且只由已经懂得替换自己的更新器来安装：同样要校验、staging（staged 的 `kent-updater` 也会跑 `herdr-app check`）、备份，并且最后才写入；已安装的版本标记会记下它带着哪一版 bootstrap。还不认识这个段的旧更新器装不了它：这时侧栏会显示 `↻ 更新器` 小标签，点开就是那条需要手动重装一次的命令，可以一键复制，也可以对该版本选择“不再提示”。
 - **网络。** 只访问 GitHub：每次检查一次 commit 查询加一个小 manifest，点更新时才下载文件；不会发送任何关于你的信息。下载的每个文件都按 manifest 校验，但 manifest 本身没有签名；只在信任这个仓库时安装。
 - **发版。** 提高 `version` 和 `notes`，运行 `python3 scripts/build-manifest.py --version X.Y.Z --notes "改了什么"`，提交 `manifest.json`。CI 会跑 `python3 scripts/build-manifest.py --check`，manifest 过期就失败。
 
@@ -112,12 +118,13 @@ Herdr 把共享 layout 当成普通文件复制，不会自动更新，所以 Ke
     "ctrl-8": "kent.select8",
     "ctrl-9": "kent.select9",
     "ctrl-shift-pagedown": "kent.next",
-    "ctrl-shift-pageup": "kent.prev"
+    "ctrl-shift-pageup": "kent.prev",
+    "ctrl-shift-l": "kent.focus-list"
   }
 }
 ```
 
-`alt-up` / `alt-down` 继续使用 Herdr 的上一个/下一个 agent；`alt-1` … `alt-9` 使用 Herdr 0.1.18 的 `agent.select`，跳到 Kent 当前 Agents 列表里的第 N 个。切换 space 用 `ctrl-shift-pageup` / `ctrl-shift-pagedown`（`kent.prev` / `kent.next`），按 Kent 画出来的顺序走，会跳过折叠分组里隐藏的行，过滤开启时也跟着过滤后的列表。`ctrl-1` … `ctrl-9` 选中侧栏里第 N 个 space 行，也就是窄栏编号打印的那个数字，不会用来选 agent。Herdr 自带的 `ctrl-N` 按它内部的 space 顺序选择，一旦分组和 worktree 嵌套打乱了行序，两者就会对不上；Kent 显示期间 `layout:kent` 的优先级高于 `global`。之前合并过旧版 `layout:kent` 的话，把 `alt-up` / `alt-down` 改回 `agent.prev` / `agent.next`，补上 `alt-N`，并保留那九行 `ctrl-N` space 绑定。
+`alt-up` / `alt-down` 继续使用 Herdr 的上一个/下一个 agent；`alt-1` … `alt-9` 使用 Herdr 0.1.18 的 `agent.select`，跳到 Kent 当前 Agents 列表里的第 N 个。切换 space 用 `ctrl-shift-pageup` / `ctrl-shift-pagedown`（`kent.prev` / `kent.next`），按 Kent 画出来的顺序走，会跳过折叠分组里隐藏的行，过滤开启时也跟着过滤后的列表。`ctrl-1` … `ctrl-9` 选中侧栏里第 N 个 space 行，也就是窄栏编号打印的那个数字，不会用来选 agent。`ctrl-shift-l` 把键盘光标放进列表（见下文）。Herdr 自带的 `ctrl-N` 按它内部的 space 顺序选择，一旦分组和 worktree 嵌套打乱了行序，两者就会对不上；Kent 显示期间 `layout:kent` 的优先级高于 `global`。之前合并过旧版 `layout:kent` 的话，把 `alt-up` / `alt-down` 改回 `agent.prev` / `agent.next`，补上 `alt-N`，并保留那九行 `ctrl-N` space 绑定。
 
 ## 使用分组
 
@@ -133,6 +140,8 @@ Herdr 把共享 layout 当成普通文件复制，不会自动更新，所以 Ke
 - 右键命名分组标题可以在组内新建 space、重命名、上下移动、折叠/展开或删除分组。删除分组不会关闭其中的 spaces。
 - 用搜索按钮、命令面板的 **Filter spaces** 或 `kent.filter` 命令打开过滤。`↑`/`↓` 移动高亮，`Enter` 打开高亮 space，`Esc` 清空并关闭。数字键和 `ctrl-shift-pageup` / `ctrl-shift-pagedown` 也跟着过滤后的 space 列表走。
 - 关闭 space 后，它会进入所属机器的 **Parked** 区域。点一行会用原文件夹在原来的分组（分组已删除则 `default`）重新打开；点行尾 `×` 可以忘掉。Parked 会跟随机器的文档同步，另一台客户端看同一台机器时会看到同一个抽屉。
+- 删除分组、忘掉 Parked 文件夹、替换本机分组之后，标题下方会出现 8 秒的 **Undo** 提示，`ctrl-z` 也能撤销。这期间做的其它操作会替换掉这条提示；撤销走的是和原操作相同的同步流程。
+- 按 `ctrl-shift-l`（或执行 **Walk the spaces list with the keyboard**）后，键盘光标会落在当前 space 上。`↑`/`↓` 按画出来的顺序走——机器标题、分组标题、行、Parked，以及“这台机器上有几个 agent”那一行都算；`Enter` 打开 space、折叠标题、重开 Parked 文件夹或聚焦 agent；`←`/`→` 折叠/展开（在行上按 `←` 会回到分组标题）；`shift-↑`/`↓` 把光标下的行或分组挪过邻居；`Esc` 取消光标。行不会因此换分组——换分组请用菜单或拖拽。
 
 对于 git checkout，space 菜单还会显示 Herdr 的 worktree 操作：`New worktree`、`Open worktree`；linked worktree 还会显示 `Remove worktree`。
 
@@ -157,7 +166,7 @@ Kent 不再写死亮色或暗色主题。它会跟随 `settings.json`、系统�
 
 ## 开发
 
-Spaces mod 源码在 `mods/kent/main.js`；Agents 变体在 `mods/kent-agents/main.js`；layout 树在 `layouts/kent.json`。
+Spaces mod 源码在 `mods/kent/main.js`；Agents 变体在 `mods/kent-agents/main.js`；layout 树在 `layouts/kent.json`。侧栏里出现的所有文案都在 `mods/kent/strings.js`，英文表和中文表各一份；新增 key 时两边都要加。
 
 在仓库根目录验证 mod：
 
@@ -173,6 +182,12 @@ node scripts/test-group-sync.js
 node scripts/test-group-sync.js --core
 ```
 
+运行更新器测试，覆盖 manifest 校验、staging、回滚和 bootstrap 自更新（PATH 上有 `herdr-app` 时还会跑一次真实的 staged 检查）：
+
+```sh
+node scripts/test-update.js
+```
+
 拖拽相关的一小段只有真鼠标能验：mod 只收真实鼠标事件。给 **Herdr Core** 开辅助功能权限后，`tests/hid-drag.py` 用 HID 级事件真的移动光标、真的按下，再用 `herdr-app shot` 读结果。`scan-edge` 会先把列表滚回顶部，再把一个被拖住的行停在给定的每个 y 上，报告列表行有没有动——这是"贴边自动滚"触发带的回归检查：
 
 ```sh
@@ -181,7 +196,13 @@ uv run --with pyobjc-framework-Quartz --with pillow python tests/hid-drag.py sca
 
 它会移动你的真实光标并按下真实按键；坐标和其它选项见脚本头部注释。它用 `HERDR_APP_HOME`（或 `--home`）指定 home，并在屏幕上有多个 Herdr 窗口时拒绝猜测：传 `--window-id`，或只保留一个窗口。指定的窗口要先切到最前面。
 
-两个 mod 各自保存一份 `icon-chip.js` 和 `icon-metrics.js`。修改任意一份后，用下面的命令校验两处副本仍然一致（且两个 mod 仍能加载）。脚本里的 `herdr-app check` 会使用临时隔离的 app home/core session，并检查每个 mod 的临时副本，不会干扰正在运行的默认 Herdr core，也不会在仓库里生成编辑器文件：
+`smoke` 是渲染层的冒烟检查，不会改动你的分组或 spaces。它把侧栏当像素读：列表空白、标题条没有文字、什么都没发生却一直在重绘（转圈卡住那一类问题），或者悬停到一行却毫无变化，都会判为失败。加 `--filter` 会额外打开再关闭过滤框，这需要知道过滤按钮的位置：更新标签把它挤偏时，请传 `--filter-at`。
+
+```sh
+uv run --with pyobjc-framework-Quartz --with pillow python tests/hid-drag.py smoke
+```
+
+两个 mod 各自保存一份 `icon-chip.js` 和 `icon-metrics.js`。修改任意一份后，用下面的命令校验两处副本仍然一致（且两个 mod 仍能加载）。它还会检查 `mods/kent/strings.js` 两张语言表的 key 是否一致，以及更新器共享的版本工具在 `core.js` 和 `update-check.js` 之间有没有走样。脚本里的 `herdr-app check` 会使用临时隔离的 app home/core session，并检查每个 mod 的临时副本，不会干扰正在运行的默认 Herdr core，也不会在仓库里生成编辑器文件：
 
 ```sh
 python3 scripts/check.py

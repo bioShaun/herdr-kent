@@ -4,7 +4,7 @@
 
 import { appHome, exec, readTextFile, writeTextFile, setShared, updates, window, notify } from "herdr";
 import * as fs from "fs/promises";
-import { canonicalText, compareVersions, managedPath, sha256Hex, utf8Length, validateManifest } from "./core.js";
+import { bootstrapPath, canonicalText, compareVersions, managedPath, sha256Hex, utf8Length, validVersion, validateManifest } from "./core.js";
 
 export const REPO = "bioShaun/herdr-kent";
 export const REF = "main";
@@ -162,6 +162,8 @@ export async function checkForUpdate(timeout = null) {
   const currentApp = appVersion();
   const compatible = !minHerdr || !currentApp || compareVersions(currentApp, minHerdr) >= 0;
   const status = newer ? (compatible ? "available" : "unsupported") : "current";
+  const bootstrapLatest = validVersion(remote.manifest.bootstrap?.version) ? remote.manifest.bootstrap.version : null;
+  const bootstrapCurrent = validVersion(local.manifest?.bootstrap?.version) ? local.manifest.bootstrap.version : "0.0.0";
   const info = {
     status,
     version: latest,
@@ -169,6 +171,8 @@ export async function checkForUpdate(timeout = null) {
     notes: String(remote.manifest.notes ?? ""),
     minHerdr,
     appVersion: currentApp,
+    bootstrapVersion: bootstrapLatest,
+    bootstrapUpdate: Boolean(bootstrapLatest) && compareVersions(bootstrapLatest, bootstrapCurrent) > 0,
     checkedAt: Date.now(),
   };
   setShared("kent.update", info);
@@ -217,13 +221,12 @@ async function stopStagedCore(stageRoot, session, timeout) {
   }
 }
 
-async function checkStagedMods(stageRoot, log, timeout, control) {
-  const mods = ["kent", "kent-agents"];
+async function checkStagedMods(stageRoot, mods, log, timeout, control) {
   const sessions = [];
   let done = 0;
   try {
-    // The two mods are independent read-only checks; run them at once so the
-    // stage gate costs one check's wall time, not two.
+    // The mods are independent read-only checks; run them at once so the
+    // stage gate costs one check's wall time, not one per mod.
     await Promise.all(mods.map(async (mod) => {
       ensureActive(control);
       const session = `kent-update-${Date.now()}-${Math.floor(Math.random() * 1000000)}`;
@@ -301,8 +304,19 @@ export async function installUpdate(remote, log = () => {}, timeout = null, cont
   log("Preparing the update...", { phase: "prepare", current: 0, total: 1 });
   const oldFiles = new Map();
 
+  // The updater's own files are replaced only when the release ships a newer
+  // bootstrap than the installed marker records. An updater that predates this
+  // section never reaches here with one, so it keeps repairing Kent with the
+  // code it was installed with.
+  const installedBootstrap = validVersion(local.manifest?.bootstrap?.version) ? local.manifest.bootstrap.version : "0.0.0";
+  const bootstrap = manifest.bootstrap && compareVersions(manifest.bootstrap.version, installedBootstrap) > 0
+    ? manifest.bootstrap.files
+    : [];
+  const entries = [...manifest.files, ...bootstrap];
+  const bootstrapPaths = new Set(bootstrap.map((entry) => entry.path));
+
   const union = new Set([
-    ...manifest.files.map((entry) => entry.path),
+    ...entries.map((entry) => entry.path),
     ...(manifest.deleted ?? []),
     ...(Array.isArray(local.manifest.files) ? local.manifest.files.map((entry) => entry.path) : []),
   ]);
@@ -311,7 +325,7 @@ export async function installUpdate(remote, log = () => {}, timeout = null, cont
   const prepOld = (async () => {
     for (const path of union) {
       ensureActive(control);
-      if (!managedPath(path)) continue;
+      if (!managedPath(path) && !bootstrapPath(path)) continue;
       const old = await withTimeout(
         readTextFile(homePath(path)).catch(() => null),
         timeout, REQUEST_TIMEOUT_MS, `Reading ${path} did not finish in 15s.`,
@@ -320,11 +334,11 @@ export async function installUpdate(remote, log = () => {}, timeout = null, cont
     }
   })();
 
-  const totalFiles = manifest.files.length;
+  const totalFiles = entries.length;
   // Progress is weighted by bytes, not files: main.js is a hundred times the
   // size of mod.json, so file counting would sprint through the small files
   // and then look stuck on the big one.
-  const totalBytes = manifest.files.reduce((sum, entry) => sum + entry.size, 0) || 1;
+  const totalBytes = entries.reduce((sum, entry) => sum + entry.size, 0) || 1;
   let bytesDone = 0;
   let filesDone = 0;
   log(`Downloading ${totalFiles} files from ${String(remote.ref).slice(0, 8)}...`, { phase: "download", current: 0, total: totalBytes, file: 0, files: totalFiles });
@@ -342,7 +356,7 @@ export async function installUpdate(remote, log = () => {}, timeout = null, cont
     filesDone += 1;
     log(`Downloaded ${entry.path} (${filesDone}/${totalFiles}).`, { phase: "download", current: bytesDone, total: totalBytes, file: filesDone, files: totalFiles });
   };
-  const queue = [...manifest.files];
+  const queue = [...entries];
   const downloading = Promise.all(Array.from({ length: Math.min(4, queue.length) }, async () => {
     while (queue.length) {
       ensureActive(control);
@@ -361,20 +375,22 @@ export async function installUpdate(remote, log = () => {}, timeout = null, cont
     throw new Error(`layouts/kent.json is not valid JSON: ${error?.message ?? error}`);
   }
 
+  const stagedMods = ["kent", "kent-agents"];
+  if (bootstrap.length) stagedMods.push("kent-updater");
   const stageRoot = homePath(`${STAGING}/staging-${stamp()}`);
   await fs.mkdir(stageRoot, { recursive: true });
   try {
     for (const [path, content] of nextFiles) {
-      if (!path.startsWith("mods/kent/") && !path.startsWith("mods/kent-agents/")) continue;
+      if (!path.startsWith("mods/")) continue;
       const target = `${stageRoot}/${path}`;
       await fs.mkdir(target.slice(0, target.lastIndexOf("/")), { recursive: true });
       await fs.writeFile(target, content);
     }
-    log("Checking the staged mods...", { phase: "stage", current: 0, total: 2 });
+    log("Checking the staged mods...", { phase: "stage", current: 0, total: stagedMods.length });
     ensureActive(control);
-    await checkStagedMods(stageRoot, log, timeout, control);
+    await checkStagedMods(stageRoot, stagedMods, log, timeout, control);
     ensureActive(control);
-    log("Staged mods check passed.", { phase: "stage", current: 2, total: 2 });
+    log("Staged mods check passed.", { phase: "stage", current: stagedMods.length, total: stagedMods.length });
   } finally {
     await removePath(stageRoot).catch(() => {});
   }
@@ -396,7 +412,7 @@ export async function installUpdate(remote, log = () => {}, timeout = null, cont
   try {
     for (const [path, content] of nextFiles) {
       ensureActive(control);
-      if (!path.startsWith("mods/")) continue;
+      if (!path.startsWith("mods/") || bootstrapPaths.has(path)) continue;
       await writeManaged(path, content, oldFiles.get(path));
       written.push(path);
     }
@@ -409,6 +425,15 @@ export async function installUpdate(remote, log = () => {}, timeout = null, cont
     for (const [path, content] of nextFiles) {
       ensureActive(control);
       if (!path.startsWith("layouts/")) continue;
+      await writeManaged(path, content, oldFiles.get(path));
+      written.push(path);
+    }
+    // The updater's own files go after everything else they repair: if the
+    // write fails here, the rollback below still has the old bootstrap in the
+    // backup directory and in memory.
+    for (const [path, content] of nextFiles) {
+      ensureActive(control);
+      if (!bootstrapPaths.has(path)) continue;
       await writeManaged(path, content, oldFiles.get(path));
       written.push(path);
     }
@@ -439,6 +464,7 @@ export async function installUpdate(remote, log = () => {}, timeout = null, cont
     version: manifest.version,
     currentVersion: manifest.version,
     notes: String(manifest.notes ?? ""),
+    bootstrapVersion: manifest.bootstrap?.version ?? null,
     checkedAt: Date.now(),
   };
   setShared("kent.update", info);
@@ -452,5 +478,12 @@ export async function installUpdate(remote, log = () => {}, timeout = null, cont
     timeout: 8000,
   });
   log(`Updated to ${manifest.version}. Backup: ${backupDir}`, { phase: "done", current: 1, total: 1 });
-  return { ok: true, version: manifest.version, backupDir, changed: written.length, removed: removed.length };
+  return {
+    ok: true,
+    version: manifest.version,
+    backupDir,
+    changed: written.length,
+    removed: removed.length,
+    bootstrap: bootstrap.length ? manifest.bootstrap.version : null,
+  };
 }
