@@ -1,8 +1,8 @@
 {
-  "version": "1.4.1",
+  "version": "1.5.0",
   "channel": "stable",
   "minHerdr": "0.1.18",
-  "notes": "Update check works on networks that block raw.githubusercontent.com",
+  "notes": "Undo for destructive changes, updater self-update, first-run grouping hint, more layout options, keyboard list navigation, English/中文 switch",
   "files": [
     {
       "path": "layouts/kent.json",
@@ -72,7 +72,7 @@
   ],
   "deleted": [],
   "bootstrap": {
-    "version": "1.4.1",
+    "version": "1.5.0",
     "files": [
       {
         "path": "mods/kent-updater/core.js",
